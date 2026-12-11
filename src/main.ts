@@ -2,8 +2,10 @@ import * as core from '@actions/core'
 import {
   assertBranchFits,
   getAnalyzer,
+  getMaliciousPackages,
   getProject,
   getResult,
+  printable,
   startAnalysis,
   waitForAnalysis,
   type Connection,
@@ -32,6 +34,120 @@ function readConnection(): Connection {
   return { url, organizationId, token }
 }
 
+/** Which findings fail the run. */
+type FailOn = Record<
+  'critical' | 'high' | 'medium' | 'low' | 'info' | 'malicious',
+  boolean
+>
+
+/**
+ * Fails the run with an error's message.
+ *
+ * @param error What was thrown.
+ */
+function fail(error: unknown): void {
+  core.setFailed(error instanceof Error ? error.message : String(error))
+}
+
+/**
+ * Reports the vulnerabilities of an ended analysis and sets their output.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param failOn Which findings fail the run; the others only warn.
+ */
+async function reportVulnerabilities(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  failOn: FailOn
+): Promise<void> {
+  const result = await getResult(connection, projectId, analysisId)
+
+  const severityLevels = [
+    {
+      key: 'critical',
+      count: result.data.number_of_critical,
+      fail: failOn.critical
+    },
+    { key: 'high', count: result.data.number_of_high, fail: failOn.high },
+    {
+      key: 'medium',
+      count: result.data.number_of_medium,
+      fail: failOn.medium
+    },
+    { key: 'low', count: result.data.number_of_low, fail: failOn.low },
+    // Vulnerabilities of severity none, and those without a score.
+    { key: 'info', count: result.data.number_of_none, fail: failOn.info }
+  ]
+
+  for (const level of severityLevels) {
+    if (level.count > 0) {
+      const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities'
+      const message = `CodeClarity found ${level.count} ${level.key} ${noun}`
+      if (level.fail) {
+        core.setFailed(message)
+      } else {
+        core.warning(message)
+      }
+    }
+  }
+
+  // Set outputs for other workflow steps to use
+  core.setOutput('vulnerabilities', result)
+}
+
+/**
+ * Names the known malicious packages of an ended analysis and sets their output.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param failOn Which findings fail the run; the others only warn.
+ */
+async function reportMaliciousPackages(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  failOn: FailOn
+): Promise<void> {
+  const { advisories, errors } = await getMaliciousPackages(
+    connection,
+    projectId,
+    analysisId
+  )
+  // An empty output means none, so it needs every workspace.
+  if (advisories.length > 0 || errors.length === 0) {
+    core.setOutput('maliciousPackages', advisories)
+  }
+  // A package version can have several advisories; it counts once.
+  const packages = new Set<string>()
+  for (const advisory of advisories) {
+    const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`
+    packages.add(name)
+    core.info(
+      `Known malicious package: ${printable(name)} (${printable(advisory.AdvisoryId)})`
+    )
+  }
+  if (packages.size > 0) {
+    const noun = packages.size === 1 ? 'package' : 'packages'
+    const message = `CodeClarity found ${packages.size} known malicious ${noun}`
+    if (failOn.malicious) {
+      core.setFailed(message)
+    } else {
+      core.warning(message)
+    }
+  }
+  if (errors.length > 0) {
+    const noun = errors.length === 1 ? 'workspace' : 'workspaces'
+    core.warning(
+      `The list of malicious packages is incomplete: ${errors.length} ${noun} could not be read`
+    )
+    errors.forEach(fail)
+  }
+}
+
 /**
  * The main function for the action.
  *
@@ -44,12 +160,13 @@ export async function run(timing?: Timing): Promise<void> {
     const branch = core.getInput('branch')
     const projectName = core.getInput('projectName')
     // Read before anything starts: a value that is not a boolean throws.
-    const failOn = {
+    const failOn: FailOn = {
       critical: core.getBooleanInput('failOnCritical'),
       high: core.getBooleanInput('failOnHigh'),
       medium: core.getBooleanInput('failOnMedium'),
       low: core.getBooleanInput('failOnLow'),
-      info: core.getBooleanInput('failOnInfo')
+      info: core.getBooleanInput('failOnInfo'),
+      malicious: core.getBooleanInput('failOnMalicious')
     }
     assertBranchFits(branch)
 
@@ -72,41 +189,16 @@ export async function run(timing?: Timing): Promise<void> {
       `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
     )
     await waitForAnalysis(connection, projectId, analysisId, timing)
-    const result = await getResult(connection, projectId, analysisId)
 
-    const severityLevels = [
-      {
-        key: 'critical',
-        count: result.data.number_of_critical,
-        fail: failOn.critical
-      },
-      { key: 'high', count: result.data.number_of_high, fail: failOn.high },
-      {
-        key: 'medium',
-        count: result.data.number_of_medium,
-        fail: failOn.medium
-      },
-      { key: 'low', count: result.data.number_of_low, fail: failOn.low },
-      // Vulnerabilities of severity none, and those without a score.
-      { key: 'info', count: result.data.number_of_none, fail: failOn.info }
-    ]
-
-    for (const level of severityLevels) {
-      if (level.count > 0) {
-        const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities'
-        const message = `CodeClarity found ${level.count} ${level.key} ${noun}`
-        if (level.fail) {
-          core.setFailed(message)
-        } else {
-          core.warning(message)
-        }
+    // The run fails if either read does, but still reports the other one.
+    for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
+      try {
+        await report(connection, projectId, analysisId, failOn)
+      } catch (error) {
+        fail(error)
       }
     }
-
-    // Set outputs for other workflow steps to use
-    core.setOutput('vulnerabilities', result)
   } catch (error) {
-    // Fail the workflow run if an error occurs
-    core.setFailed(error instanceof Error ? error.message : String(error))
+    fail(error)
   }
 }

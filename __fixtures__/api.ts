@@ -18,8 +18,8 @@ export interface Call {
 }
 
 /**
- * Replaces fetch with an API that answers by "METHOD /path" (without the
- * query). A route with several answers gives them in order, then repeats the
+ * Replaces fetch with an API that answers by "METHOD /path", with the query if
+ * a route names it, else without. A route with several answers gives them in order, then repeats the
  * last one.
  *
  * @param routes The answers by route.
@@ -36,7 +36,7 @@ export function stubApi(routes: Record<string, Answer | Answer[]>): Call[] {
       authorization: new Headers(init?.headers).get('authorization'),
       body: init?.body ? JSON.parse(String(init.body)) : undefined
     })
-    const found = routes[route]
+    const found = routes[route + url.search] ?? routes[route]
     if (!found) throw new Error(`Unexpected request: ${route}`)
     const answer = Array.isArray(found)
       ? found.length > 1

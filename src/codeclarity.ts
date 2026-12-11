@@ -40,6 +40,14 @@ export interface VulnerabilityResponse {
   status_code: number
 }
 
+/** A package version known to be malicious, under the API's field names. */
+export interface MaliciousPackage {
+  AdvisoryId: string
+  AffectedDependency: string
+  AffectedVersion: string
+  DirectDependency: boolean
+}
+
 /** The longest branch name the API stores. */
 const MAX_BRANCH_LENGTH = 25
 
@@ -58,6 +66,17 @@ class AnalysisFailed extends Error {}
 
 const ENDED_WELL = ['completed', 'finished', 'success']
 const ENDED_BADLY = ['failed', 'failure', 'cancelled']
+
+/**
+ * Makes outside text safe to log: the runner acts on lines that start with ::
+ * and on ##[ anywhere in a line.
+ *
+ * @param text The text, such as a package name.
+ * @returns The text with every unexpected character replaced by a question mark.
+ */
+export function printable(text: string): string {
+  return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?')
+}
 
 /**
  * Calls a route of the organization and returns its JSON answer.
@@ -383,4 +402,84 @@ export async function getResult(
     throw new Error('Could not read the results: unexpected answer')
   }
   return result
+}
+
+/**
+ * Reads the workspaces of an ended analysis. A nested project with its own lock
+ * file has a workspace of its own.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns The workspaces' names.
+ */
+async function getWorkspaces(
+  connection: Connection,
+  projectId: string,
+  analysisId: string
+): Promise<string[]> {
+  const action = 'read the workspaces'
+  const { data } = await call<{ data?: { workspaces?: string[] } }>(
+    connection,
+    action,
+    `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`
+  )
+  // Without a workspace nothing would be checked, which must not pass.
+  if (!Array.isArray(data?.workspaces) || data.workspaces.length === 0) {
+    throw new Error(`Could not ${action}: unexpected answer`)
+  }
+  return data.workspaces
+}
+
+/**
+ * Reads the known malicious packages an ended analysis found in any workspace.
+ * The API counts them apart from the vulnerabilities.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns One entry per advisory and package version, without the advisory's
+ *   long description, direct if it is direct in any workspace; and one error per
+ *   workspace that could not be read.
+ */
+export async function getMaliciousPackages(
+  connection: Connection,
+  projectId: string,
+  analysisId: string
+): Promise<{ advisories: MaliciousPackage[]; errors: unknown[] }> {
+  const errors: unknown[] = []
+  const found = new Map<string, MaliciousPackage>()
+  const workspaces = await getWorkspaces(connection, projectId, analysisId)
+  for (const workspace of workspaces) {
+    const action = `read the malicious packages of workspace ${printable(workspace)}`
+    try {
+      const { data } = await call<{ data?: MaliciousPackage[] }>(
+        connection,
+        action,
+        `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`
+      )
+      if (!Array.isArray(data)) {
+        throw new Error(`Could not ${action}: unexpected answer`)
+      }
+      for (const advisory of data) {
+        const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory
+        const key = JSON.stringify([
+          AdvisoryId,
+          AffectedDependency,
+          AffectedVersion
+        ])
+        found.set(key, {
+          AdvisoryId,
+          AffectedDependency,
+          AffectedVersion,
+          DirectDependency:
+            advisory.DirectDependency ||
+            found.get(key)?.DirectDependency === true
+        })
+      }
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  return { advisories: [...found.values()], errors }
 }
