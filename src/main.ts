@@ -92,7 +92,8 @@ export async function run(): Promise<void> {
 
     for (const level of severityLevels) {
       if (level.count > 0) {
-        const message = `CodeClarity found ${level.count} ${level.key} vulnerabilit${level.count !== 1 ? 'ies' : 'y'}`
+        const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities'
+        const message = `CodeClarity found ${level.count} ${level.key} ${noun}`
         if (level.fail) {
           core.setFailed(message)
         } else {

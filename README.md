@@ -52,9 +52,9 @@ severities you choose.
 
 1. Import the repository in the CodeClarity web app once. The action cannot do
    it, because the GitHub integration belongs to a user.
-2. As an organization admin, create an Organization token of scope `analyze` on
+1. As an organization admin, create an Organization token of scope `analyze` on
    the organization's tokens page.
-3. In the GitHub repository, store the token as the secret `CODECLARITY_TOKEN`,
+1. In the GitHub repository, store the token as the secret `CODECLARITY_TOKEN`,
    and the instance and organization as the variables `CODECLARITY_URL` and
    `CODECLARITY_ORG`.
 
@@ -76,7 +76,7 @@ severities you choose.
 | Variable            | Value                                                             |
 | ------------------- | ----------------------------------------------------------------- |
 | `CODECLARITY_URL`   | The instance's API, such as `https://codeclarity.example.com/api` |
-| `CODECLARITY_ORG`   | The organization's id                                             |
+| `CODECLARITY_ORG`   | The organization's ID                                             |
 | `CODECLARITY_TOKEN` | The Organization token                                            |
 
 These are the variables the `codeclarity` CLI reads. For an instance with a
