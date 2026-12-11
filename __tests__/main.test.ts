@@ -84,6 +84,30 @@ function stubRun(
 const stubMalicious = (...advisories: unknown[]) =>
   stubRun(none, ['completed'], { body: { data: advisories } })
 
+const noLockfile =
+  'package.json has no lockfile (package-lock.json, yarn.lock, pnpm-lock.yaml)'
+
+/** Stubs a run whose analysis has these steps, as the API answers them. */
+const stubSteps = (steps: unknown, counts = none) =>
+  stubRun(counts, [], undefined, {
+    [`GET ${org}/projects/p/analyses/an`]: {
+      body: { data: { status: 'completed', steps } }
+    }
+  })
+
+/** Stubs a run whose SBOM step skipped these folders. */
+const stubSkipped = (folders: unknown[], counts = none) =>
+  stubSteps(
+    [
+      [
+        { Name: 'js-sbom', Result: { sbomKey: 'k', skipped_folders: folders } },
+        { Name: 'php-sbom', Result: { skip_reason: 'does not apply' } }
+      ],
+      [{ Name: 'vuln-finder', Result: null }]
+    ],
+    counts
+  )
+
 /** Stubs a run without vulnerabilities, with an answer for each workspace. */
 const stubWorkspaces = (
   answers: Record<string, Answer>,
@@ -124,7 +148,8 @@ describe('main.ts', () => {
       failOnMedium: 'false',
       failOnLow: 'false',
       failOnInfo: 'false',
-      failOnMalicious: 'true'
+      failOnMalicious: 'true',
+      allowSkippedFolders: 'false'
     }
     // Like the real ones: an unknown input reads as empty, which no boolean is.
     core.getInput.mockImplementation((name) => inputs[name] ?? '')
@@ -497,6 +522,166 @@ describe('main.ts', () => {
     const input = new RegExp(`^  ${name}:\\n((?:    .*\\n)+)`, 'm').exec(action)
 
     expect(input?.[1]).toMatch(/^ {4}default: 'true'$/m)
+  })
+
+  it.each([
+    'failOnCritical',
+    'failOnHigh',
+    'failOnMedium',
+    'failOnLow',
+    'failOnInfo',
+    'failOnMalicious'
+  ])('fails on a skipped folder with only %s', async (name) => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }])
+    inputs.failOnMalicious = 'false'
+    inputs[name] = 'true'
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      `Skipped folder: examples/demo: ${noLockfile}`
+    )
+    expect(core.setFailed.mock.calls).toEqual([
+      [
+        'The analysis is incomplete: 1 folder was skipped. Set allowSkippedFolders to true to accept that'
+      ]
+    ])
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  it('only warns about a skipped folder when no failOn input is on', async () => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }])
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      `Skipped folder: examples/demo: ${noLockfile}`
+    )
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      ['The analysis is incomplete: 1 folder was skipped']
+    ])
+  })
+
+  it('accepts skipped folders with allowSkippedFolders and keeps the thresholds', async () => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }], {
+      ...none,
+      high: 1
+    })
+    inputs.failOnHigh = 'true'
+    inputs.allowSkippedFolders = 'true'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 1 high vulnerability']
+    ])
+    expect(core.warning.mock.calls).toEqual([
+      ['The analysis is incomplete: 1 folder was skipped']
+    ])
+  })
+
+  it('reports the vulnerabilities and sets the outputs before it fails on skipped folders', async () => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }], {
+      ...none,
+      high: 1
+    })
+
+    await run(timing)
+
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 1 high vulnerability']
+    ])
+    expect(core.setOutput.mock.calls.map(([name]) => name)).toEqual([
+      'vulnerabilities',
+      'maliciousPackages'
+    ])
+    expect(core.setFailed).toHaveBeenCalledTimes(1)
+    expect(core.setFailed.mock.invocationCallOrder[0]).toBeGreaterThan(
+      Math.max(...core.setOutput.mock.invocationCallOrder)
+    )
+  })
+
+  it('reports skipped folders when the results cannot be read', async () => {
+    stubRun(none, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: {
+        body: {
+          data: {
+            status: 'completed',
+            steps: [
+              [{ Result: { skipped_folders: [{ path: 'a', reason: 'b' }] } }]
+            ]
+          }
+        }
+      },
+      [`${results}/vulnerabilities/stats`]: { status: 404, body: {} }
+    })
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith('Skipped folder: a: b')
+    expect(core.setFailed).toHaveBeenCalledTimes(2)
+  })
+
+  it('lists at most 20 skipped folders, each once', async () => {
+    const folders = Array.from({ length: 50 }, (_, i) => ({
+      path: `examples/${i}`,
+      reason: noLockfile
+    }))
+    // Two plugins can report the same folder.
+    stubSkipped([...folders, ...folders])
+
+    await run(timing)
+
+    const listed = core.info.mock.calls
+      .map(([line]) => line)
+      .filter((line) => line.startsWith('Skipped folder: '))
+    expect(listed).toHaveLength(20)
+    expect(core.info).toHaveBeenCalledWith('and 30 more skipped folders')
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining('50 folders were skipped')
+    )
+  })
+
+  it('keeps workflow commands in a skipped folder out of the log', async () => {
+    stubSkipped([
+      { path: 'a\r\n::error::x', reason: '\u001b[2K\u2028##[error]y\u202e' },
+      { path: '::add-mask::z', reason: 'r'.repeat(500) },
+      { path: 7 }
+    ])
+
+    await run(timing)
+
+    const listed = core.info.mock.calls
+      .map(([line]) => line)
+      .filter((line) => line.startsWith('Skipped folder: '))
+    expect(listed).toEqual([
+      'Skipped folder: a??::error::x: ??2K????error?y?',
+      `Skipped folder: ::add-mask::z: ${'r'.repeat(200)}...`,
+      'Skipped folder: unnamed folder: no reason given'
+    ])
+  })
+
+  it.each([
+    ['no steps', undefined],
+    ['steps without the field', [[{ Name: 'js-sbom', Result: {} }]]],
+    ['an empty list', [[{ Result: { skipped_folders: [] } }]]],
+    ['a null list', [[{ Result: { skipped_folders: null } }]]],
+    ['steps of another shape', [null, [null, { Result: 'text' }], 'x']]
+  ])('passes without a warning on %s', async (_, steps) => {
+    stubSteps(steps)
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  it('leaves allowSkippedFolders off by default in action.yml', () => {
+    expect(readFileSync('action.yml', 'utf8')).toMatch(
+      /^ {2}allowSkippedFolders:\n(?: {4}.*\n)* {4}default: 'false'$/m
+    )
   })
 
   it('fails without results when the analysis fails', async () => {

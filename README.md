@@ -46,7 +46,8 @@ external (CodeQL), with more coming soon.
 
 The action analyzes a branch of a project on your CodeClarity instance, waits
 for the analysis to end, and fails the job if it finds vulnerabilities of the
-severities you choose or known malicious packages.
+severities you choose or known malicious packages. By default it also fails if
+the analysis skipped folders, because its results are then incomplete.
 
 Exceptions apply a few seconds after an analysis ends, so the action waits for
 them before it reads the results. If they do not apply within a minute, it warns
@@ -99,6 +100,21 @@ cannot be read, the job fails whatever the inputs say.
 These are the variables the `codeclarity` CLI reads. For an instance with a
 private CA, point `NODE_EXTRA_CA_CERTS` at the CA certificate.
 
+### Skipped folders
+
+An analysis can skip folders, such as one with a `package.json` but no lockfile.
+Vulnerabilities there are not found, so a run that skipped a folder **fails by
+default**: it fails when any `failOn` input is `true`, and all of them are
+unless you set them. With every `failOn` input `false`, it only warns.
+
+The job still reports what it found and sets the outputs. The log lists the
+first 20 skipped folders with the reason for each. To pass, fix the folders, or
+set `allowSkippedFolders: true` to accept incomplete results: skipped folders
+then only warn, and the `failOn` inputs still apply to what was found.
+
+Instances older than this report do not say which folders were skipped, so
+nothing changes with them.
+
 ### Outputs
 
 | Output              | Value                                                                                                                              |
@@ -135,6 +151,9 @@ through `env`, not with `${{ }}` inside `run`.
   before, so a passing job can start to fail.
 - `failOnMalicious` is new, and is `true` unless you set it. A job that passed
   with a known malicious package now fails.
+- A job now fails when the analysis skipped folders, unless every `failOn` input
+  is `false` or `allowSkippedFolders` is `true`. See
+  [Skipped folders](#skipped-folders).
 - The `failOn` inputs accept only `true` or `false`. Any other value is an
   error; it used to mean `false`.
 

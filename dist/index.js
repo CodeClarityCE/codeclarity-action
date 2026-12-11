@@ -28959,7 +28959,7 @@ const ENDED_BADLY = ['failed', 'failure', 'cancelled'];
  * @returns The text with every unexpected character replaced by a question mark.
  */
 function printable(text) {
-    return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?');
+    return String(text).replace(/[^\w.,@/~+:!*'() -]/g, '?');
 }
 /**
  * Calls a route of the organization and returns its JSON answer.
@@ -29154,6 +29154,29 @@ const DEFAULT_TIMING = {
 const MAX_FAILED_CHECKS = 5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
+ * Lists the folders an analysis's steps skipped. The list is empty when the API
+ * or the analysis is older than it.
+ *
+ * @param steps The analysis's steps, as the API sent them.
+ * @returns The folders, each once.
+ */
+function readSkippedFolders(steps) {
+    const list = (value) => Array.isArray(value) ? value : [];
+    const found = new Map();
+    for (const step of list(steps).flatMap(list)) {
+        const { Result } = (step ?? {});
+        for (const folder of list(Result?.skipped_folders)) {
+            const { path, reason } = (folder ?? {});
+            const entry = {
+                path: typeof path === 'string' && path ? path : 'unnamed folder',
+                reason: typeof reason === 'string' && reason ? reason : 'no reason given'
+            };
+            found.set(JSON.stringify(entry), entry);
+        }
+    }
+    return [...found.values()];
+}
+/**
  * Reads an analysis.
  *
  * @param connection The instance, organization and token.
@@ -29219,7 +29242,7 @@ async function waitForExceptions(connection, projectId, analysisId, timing) {
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
- * @returns Why exceptions may not apply yet, or undefined once they do.
+ * @returns What the ended analysis says besides its results.
  */
 async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAULT_TIMING) {
     const deadline = Date.now() + timing.timeout;
@@ -29227,6 +29250,7 @@ async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAU
     let status = 'requested';
     let failedChecks = 0;
     let applied;
+    let skippedFolders;
     for (;;) {
         try {
             const data = await readAnalysis(connection, projectId, analysisId);
@@ -29234,6 +29258,7 @@ async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAU
             status = data.status;
             if (ENDED_WELL.includes(status)) {
                 applied = data.exceptions_applied;
+                skippedFolders = readSkippedFolders(data.steps);
                 break;
             }
             if (ENDED_BADLY.includes(status)) {
@@ -29258,11 +29283,12 @@ async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAU
     }
     if (typeof applied !== 'boolean') {
         await sleep(timing.settle);
-        return undefined;
+        return { skippedFolders };
     }
     if (applied)
-        return undefined;
-    return waitForExceptions(connection, projectId, analysisId, timing);
+        return { skippedFolders };
+    const notApplied = await waitForExceptions(connection, projectId, analysisId, timing);
+    return { notApplied, skippedFolders };
 }
 /**
  * Reads how many vulnerabilities of each severity an ended analysis found.
@@ -29363,6 +29389,10 @@ function readConnection() {
     setSecret(token);
     return { url, organizationId, token };
 }
+/** How many skipped folders the log lists. */
+const MAX_SKIPPED_SHOWN = 20;
+/** How many characters of a folder's name or reason the log shows. */
+const MAX_SHOWN_LENGTH = 200;
 /**
  * Fails the run with an error's message.
  *
@@ -29450,6 +29480,34 @@ async function reportMaliciousPackages(connection, projectId, analysisId, failOn
     }
 }
 /**
+ * Lists the folders an analysis skipped, so its results are not taken as complete.
+ *
+ * @param folders The skipped folders.
+ * @param failOn Which findings fail the run; if any do, a skipped folder does too.
+ * @param allowed Only warn, whatever failOn says.
+ */
+function reportSkippedFolders(folders, failOn, allowed) {
+    if (folders.length === 0)
+        return;
+    const shown = (text) => text.length > MAX_SHOWN_LENGTH
+        ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
+        : printable(text);
+    for (const { path, reason } of folders.slice(0, MAX_SKIPPED_SHOWN)) {
+        info(`Skipped folder: ${shown(path)}: ${shown(reason)}`);
+    }
+    if (folders.length > MAX_SKIPPED_SHOWN) {
+        info(`and ${folders.length - MAX_SKIPPED_SHOWN} more skipped folders`);
+    }
+    const count = folders.length === 1 ? '1 folder was' : `${folders.length} folders were`;
+    const message = `The analysis is incomplete: ${count} skipped`;
+    if (!allowed && Object.values(failOn).includes(true)) {
+        setFailed(`${message}. Set allowSkippedFolders to true to accept that`);
+    }
+    else {
+        warning(message);
+    }
+}
+/**
  * The main function for the action.
  *
  * @param timing How long to wait for the analysis; the tests shorten it.
@@ -29469,12 +29527,13 @@ async function run(timing) {
             info: getBooleanInput('failOnInfo'),
             malicious: getBooleanInput('failOnMalicious')
         };
+        const allowSkippedFolders = getBooleanInput('allowSkippedFolders');
         assertBranchFits(branch);
         const projectId = await getProject(connection, getInput('serverUrl'), projectName);
         const analyzer = await getAnalyzer(connection, getInput('analyzerName'));
         const analysisId = await startAnalysis(connection, projectId, analyzer, branch);
         info(`Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`);
-        const notApplied = await waitForAnalysis(connection, projectId, analysisId, timing);
+        const { notApplied, skippedFolders } = await waitForAnalysis(connection, projectId, analysisId, timing);
         if (notApplied) {
             warning(`${notApplied}. Excepted vulnerabilities may still be counted`);
         }
@@ -29487,6 +29546,7 @@ async function run(timing) {
                 fail(error);
             }
         }
+        reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders);
     }
     catch (error) {
         fail(error);

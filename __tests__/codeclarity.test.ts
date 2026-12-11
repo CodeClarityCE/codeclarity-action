@@ -199,7 +199,9 @@ describe('codeclarity.ts', () => {
       settle: 0
     }
     const wait = (changes = {}) =>
-      waitForAnalysis(connection, 'p', 'an', { ...timing, ...changes })
+      waitForAnalysis(connection, 'p', 'an', { ...timing, ...changes }).then(
+        ({ notApplied }) => notApplied
+      )
 
     it('waits until the analysis ends', async () => {
       const calls = stubApi({
