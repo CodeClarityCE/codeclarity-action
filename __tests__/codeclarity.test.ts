@@ -187,7 +187,17 @@ describe('codeclarity.ts', () => {
       body: { data: { status: value, failure_reason } }
     })
     const broken = { status: 502, body: {} }
-    const timing = { timeout: 1000, interval: 1, maxInterval: 2, settle: 0 }
+    const ended = (exceptions_applied: boolean, value = 'completed') => ({
+      body: { data: { status: value, exceptions_applied } }
+    })
+    const timing = {
+      timeout: 1000,
+      interval: 1,
+      maxInterval: 2,
+      exceptionsTimeout: 1000,
+      exceptionsInterval: 1,
+      settle: 0
+    }
     const wait = (changes = {}) =>
       waitForAnalysis(connection, 'p', 'an', { ...timing, ...changes })
 
@@ -201,13 +211,65 @@ describe('codeclarity.ts', () => {
       expect(calls).toHaveLength(3)
     })
 
-    it('waits for exceptions to apply after the analysis ended', async () => {
-      stubApi({ [route]: status('completed') })
+    // A settle wait this long would time the test out.
+    const noSettle = { settle: 60_000 }
+
+    it('waits until exceptions apply, without the fixed wait', async () => {
+      const calls = stubApi({
+        [route]: [status('started'), ended(false), ended(false), ended(true)]
+      })
+
+      await expect(wait(noSettle)).resolves.toBe(true)
+      expect(calls).toHaveLength(4)
+    })
+
+    it('does not wait when exceptions already apply', async () => {
+      const calls = stubApi({ [route]: ended(true) })
+
+      await expect(wait(noSettle)).resolves.toBe(true)
+      expect(calls).toHaveLength(1)
+    })
+
+    it('goes on without exceptions once their time is up', async () => {
+      const calls = stubApi({ [route]: ended(false) })
+
+      await expect(wait({ ...noSettle, exceptionsTimeout: 20 })).resolves.toBe(
+        false
+      )
+      expect(calls.length).toBeGreaterThan(1)
+    })
+
+    it('keeps waiting for exceptions after failed checks', async () => {
+      const calls = stubApi({
+        [route]: [
+          ended(false),
+          ...Array<typeof broken>(6).fill(broken),
+          UNREACHABLE,
+          ended(true)
+        ]
+      })
+
+      await expect(wait(noSettle)).resolves.toBe(true)
+      expect(calls).toHaveLength(9)
+    })
+
+    it('waits a fixed time when the API has no exceptions_applied', async () => {
+      const calls = stubApi({ [route]: status('completed') })
       const start = performance.now()
 
-      await wait({ settle: 50 })
+      await expect(wait({ settle: 50 })).resolves.toBe(true)
 
       expect(performance.now() - start).toBeGreaterThanOrEqual(45)
+      expect(calls).toHaveLength(1)
+    })
+
+    it('does not wait for exceptions after a failed analysis', async () => {
+      const calls = stubApi({ [route]: ended(false, 'failure') })
+
+      await expect(wait(noSettle)).rejects.toThrow(
+        'Analysis an ended as failure'
+      )
+      expect(calls).toHaveLength(1)
     })
 
     it.each(['failure', 'failed', 'cancelled'])(
@@ -236,7 +298,7 @@ describe('codeclarity.ts', () => {
         [route]: [...four, status('started'), ...four, status('completed')]
       })
 
-      await expect(wait()).resolves.toBeUndefined()
+      await expect(wait()).resolves.toBe(true)
     })
 
     it('gives up after five failed checks in a row', async () => {

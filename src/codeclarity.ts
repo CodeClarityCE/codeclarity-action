@@ -85,13 +85,15 @@ export function printable(text: string): string {
  * @param action What the call does, for the error message.
  * @param path The route under /org/<id>.
  * @param body The JSON body; a call with one is a POST.
+ * @param signal Ends the call early.
  * @returns The decoded answer.
  */
 async function call<T>(
   connection: Connection,
   action: string,
   path: string,
-  body?: unknown
+  body?: unknown,
+  signal?: AbortSignal
 ): Promise<T> {
   const org = encodeURIComponent(connection.organizationId)
   const url = `${connection.url.replace(/\/+$/, '')}/org/${org}${path}`
@@ -104,7 +106,8 @@ async function call<T>(
         Authorization: `Bearer ${connection.token}`,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
       },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(signal ? { signal } : {})
     })
   } catch (error) {
     // fetch only says "fetch failed"; its cause names the refused connection
@@ -309,7 +312,11 @@ export interface Timing {
   /** The wait before the second check; it doubles up to maxInterval. */
   interval: number
   maxInterval: number
-  /** The wait after the analysis ended, before its results are read. */
+  /** The longest wait for exceptions to apply after the analysis succeeded. */
+  exceptionsTimeout: number
+  /** The wait between two checks of whether exceptions apply. */
+  exceptionsInterval: number
+  /** The fixed wait instead, for an API that does not say if exceptions apply. */
   settle: number
 }
 
@@ -318,6 +325,8 @@ const DEFAULT_TIMING: Timing = {
   interval: 5_000,
   maxInterval: 30_000,
   // The API applies exceptions from a sweep that runs every 10 seconds.
+  exceptionsTimeout: 60_000,
+  exceptionsInterval: 5_000,
   settle: 15_000
 }
 
@@ -327,6 +336,73 @@ const MAX_FAILED_CHECKS = 5
 const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms))
 
+/** An analysis, as far as the waits read it. */
+interface Analysis {
+  status: string
+  failure_reason?: string | null
+  /** Missing when the API is older than this field. */
+  exceptions_applied?: boolean
+}
+
+/**
+ * Reads an analysis.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param signal Ends the call early.
+ * @returns The analysis.
+ */
+async function readAnalysis(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  signal?: AbortSignal
+): Promise<Analysis> {
+  const { data } = await call<{ data: Analysis }>(
+    connection,
+    'read the analysis',
+    `/projects/${projectId}/analyses/${analysisId}`,
+    undefined,
+    signal
+  )
+  return data
+}
+
+/**
+ * Waits until exceptions apply to a succeeded analysis. A failed check is tried
+ * again until the time is up.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param timing How long to wait.
+ * @returns False if the time was up first.
+ */
+async function waitForExceptions(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  timing: Timing
+): Promise<boolean> {
+  const signal = AbortSignal.timeout(timing.exceptionsTimeout)
+  while (!signal.aborted) {
+    await sleep(timing.exceptionsInterval)
+    try {
+      const analysis = await readAnalysis(
+        connection,
+        projectId,
+        analysisId,
+        signal
+      )
+      if (analysis.exceptions_applied) return true
+    } catch {
+      // Reading the results reports an error that lasts.
+    }
+  }
+  return false
+}
+
 /**
  * Waits until an analysis ends and its exceptions apply. Throws if the analysis
  * fails or takes too long. An unreachable API or a server error is tried again.
@@ -335,29 +411,28 @@ const sleep = (ms: number): Promise<void> =>
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
+ * @returns False if exceptions did not apply in time.
  */
 export async function waitForAnalysis(
   connection: Connection,
   projectId: string,
   analysisId: string,
   timing: Timing = DEFAULT_TIMING
-): Promise<void> {
+): Promise<boolean> {
   const deadline = Date.now() + timing.timeout
   let interval = timing.interval
   let status = 'requested'
   let failedChecks = 0
+  let applied: boolean | undefined
   for (;;) {
     try {
-      const { data } = await call<{
-        data: { status: string; failure_reason?: string | null }
-      }>(
-        connection,
-        'read the analysis',
-        `/projects/${projectId}/analyses/${analysisId}`
-      )
+      const data = await readAnalysis(connection, projectId, analysisId)
       failedChecks = 0
       status = data.status
-      if (ENDED_WELL.includes(status)) return await sleep(timing.settle)
+      if (ENDED_WELL.includes(status)) {
+        applied = data.exceptions_applied
+        break
+      }
       if (ENDED_BADLY.includes(status)) {
         const reason = data.failure_reason ? `: ${data.failure_reason}` : ''
         throw new AnalysisFailed(
@@ -378,6 +453,11 @@ export async function waitForAnalysis(
     await sleep(interval)
     interval = Math.min(2 * interval, timing.maxInterval)
   }
+  if (typeof applied !== 'boolean') {
+    await sleep(timing.settle)
+    return true
+  }
+  return applied || waitForExceptions(connection, projectId, analysisId, timing)
 }
 
 /**

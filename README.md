@@ -48,6 +48,11 @@ The action analyzes a branch of a project on your CodeClarity instance, waits
 for the analysis to end, and fails the job if it finds vulnerabilities of the
 severities you choose or known malicious packages.
 
+Exceptions apply a few seconds after an analysis ends, so the action waits for
+them before it reads the results. If they do not apply within a minute, it warns
+that excepted vulnerabilities may still be counted and goes on. With an older
+instance that does not report this, it waits 15 seconds instead.
+
 ## Usage
 
 1. Import the repository in the CodeClarity web app once. The action cannot do
