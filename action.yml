@@ -61,6 +61,13 @@ inputs:
     required: false
     default: 'true'
 
+  allowSkippedFolders:
+    description:
+      Only warn when the analysis skipped folders. Otherwise that fails the
+      action if any failOn input is true
+    required: false
+    default: 'false'
+
 # Define your outputs here.
 outputs:
   vulnerabilities:

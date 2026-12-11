@@ -75,7 +75,7 @@ const ENDED_BADLY = ['failed', 'failure', 'cancelled']
  * @returns The text with every unexpected character replaced by a question mark.
  */
 export function printable(text: string): string {
-  return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?')
+  return String(text).replace(/[^\w.,@/~+:!*'() -]/g, '?')
 }
 
 /**
@@ -342,6 +342,50 @@ interface Analysis {
   failure_reason?: string | null
   /** Missing when the API is older than this field. */
   exceptions_applied?: boolean
+  /** The plugins' results by stage; their shape is not checked here. */
+  steps?: unknown
+}
+
+/** A project folder an analysis found but did not analyze, and why. */
+export interface SkippedFolder {
+  path: string
+  reason: string
+}
+
+/** A succeeded analysis. */
+export interface EndedAnalysis {
+  /** Why exceptions may not apply yet, or undefined once they do. */
+  notApplied?: string
+  /** The folders its steps skipped, each once. */
+  skippedFolders: SkippedFolder[]
+}
+
+/**
+ * Lists the folders an analysis's steps skipped. The list is empty when the API
+ * or the analysis is older than it.
+ *
+ * @param steps The analysis's steps, as the API sent them.
+ * @returns The folders, each once.
+ */
+function readSkippedFolders(steps: unknown): SkippedFolder[] {
+  const list = (value: unknown): unknown[] =>
+    Array.isArray(value) ? value : []
+  const found = new Map<string, SkippedFolder>()
+  for (const step of list(steps).flatMap(list)) {
+    const { Result } = (step ?? {}) as {
+      Result?: { skipped_folders?: unknown } | null
+    }
+    for (const folder of list(Result?.skipped_folders)) {
+      const { path, reason } = (folder ?? {}) as Record<string, unknown>
+      const entry = {
+        path: typeof path === 'string' && path ? path : 'unnamed folder',
+        reason:
+          typeof reason === 'string' && reason ? reason : 'no reason given'
+      }
+      found.set(JSON.stringify(entry), entry)
+    }
+  }
+  return [...found.values()]
 }
 
 /**
@@ -433,19 +477,20 @@ async function waitForExceptions(
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
- * @returns Why exceptions may not apply yet, or undefined once they do.
+ * @returns What the ended analysis says besides its results.
  */
 export async function waitForAnalysis(
   connection: Connection,
   projectId: string,
   analysisId: string,
   timing: Timing = DEFAULT_TIMING
-): Promise<string | undefined> {
+): Promise<EndedAnalysis> {
   const deadline = Date.now() + timing.timeout
   let interval = timing.interval
   let status = 'requested'
   let failedChecks = 0
   let applied: boolean | undefined
+  let skippedFolders: SkippedFolder[]
   for (;;) {
     try {
       const data = await readAnalysis(connection, projectId, analysisId)
@@ -453,6 +498,7 @@ export async function waitForAnalysis(
       status = data.status
       if (ENDED_WELL.includes(status)) {
         applied = data.exceptions_applied
+        skippedFolders = readSkippedFolders(data.steps)
         break
       }
       if (ENDED_BADLY.includes(status)) {
@@ -477,10 +523,16 @@ export async function waitForAnalysis(
   }
   if (typeof applied !== 'boolean') {
     await sleep(timing.settle)
-    return undefined
+    return { skippedFolders }
   }
-  if (applied) return undefined
-  return waitForExceptions(connection, projectId, analysisId, timing)
+  if (applied) return { skippedFolders }
+  const notApplied = await waitForExceptions(
+    connection,
+    projectId,
+    analysisId,
+    timing
+  )
+  return { notApplied, skippedFolders }
 }
 
 /**

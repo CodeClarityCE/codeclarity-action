@@ -9,6 +9,7 @@ import {
   startAnalysis,
   waitForAnalysis,
   type Connection,
+  type SkippedFolder,
   type Timing
 } from './codeclarity.js'
 
@@ -39,6 +40,12 @@ type FailOn = Record<
   'critical' | 'high' | 'medium' | 'low' | 'info' | 'malicious',
   boolean
 >
+
+/** How many skipped folders the log lists. */
+const MAX_SKIPPED_SHOWN = 20
+
+/** How many characters of a folder's name or reason the log shows. */
+const MAX_SHOWN_LENGTH = 200
 
 /**
  * Fails the run with an error's message.
@@ -149,6 +156,39 @@ async function reportMaliciousPackages(
 }
 
 /**
+ * Lists the folders an analysis skipped, so its results are not taken as complete.
+ *
+ * @param folders The skipped folders.
+ * @param failOn Which findings fail the run; if any do, a skipped folder does too.
+ * @param allowed Only warn, whatever failOn says.
+ */
+function reportSkippedFolders(
+  folders: SkippedFolder[],
+  failOn: FailOn,
+  allowed: boolean
+): void {
+  if (folders.length === 0) return
+  const shown = (text: string): string =>
+    text.length > MAX_SHOWN_LENGTH
+      ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
+      : printable(text)
+  for (const { path, reason } of folders.slice(0, MAX_SKIPPED_SHOWN)) {
+    core.info(`Skipped folder: ${shown(path)}: ${shown(reason)}`)
+  }
+  if (folders.length > MAX_SKIPPED_SHOWN) {
+    core.info(`and ${folders.length - MAX_SKIPPED_SHOWN} more skipped folders`)
+  }
+  const count =
+    folders.length === 1 ? '1 folder was' : `${folders.length} folders were`
+  const message = `The analysis is incomplete: ${count} skipped`
+  if (!allowed && Object.values(failOn).includes(true)) {
+    core.setFailed(`${message}. Set allowSkippedFolders to true to accept that`)
+  } else {
+    core.warning(message)
+  }
+}
+
+/**
  * The main function for the action.
  *
  * @param timing How long to wait for the analysis; the tests shorten it.
@@ -168,6 +208,7 @@ export async function run(timing?: Timing): Promise<void> {
       info: core.getBooleanInput('failOnInfo'),
       malicious: core.getBooleanInput('failOnMalicious')
     }
+    const allowSkippedFolders = core.getBooleanInput('allowSkippedFolders')
     assertBranchFits(branch)
 
     const projectId = await getProject(
@@ -188,7 +229,7 @@ export async function run(timing?: Timing): Promise<void> {
     core.info(
       `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
     )
-    const notApplied = await waitForAnalysis(
+    const { notApplied, skippedFolders } = await waitForAnalysis(
       connection,
       projectId,
       analysisId,
@@ -208,6 +249,7 @@ export async function run(timing?: Timing): Promise<void> {
         fail(error)
       }
     }
+    reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders)
   } catch (error) {
     fail(error)
   }
