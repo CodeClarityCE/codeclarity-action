@@ -36,7 +36,79 @@ external (CodeQL), with more coming soon.
 
 - [CodeClarity GitHub Action](#codeclarity-github-action)
   - [Overview](#overview)
+  - [Usage](#usage)
+  - [Upgrading from v0](#upgrading-from-v0)
+  - [Development](#development)
 
 </details>
 
 ## Overview
+
+The action analyzes a branch of a project on your CodeClarity instance, waits
+for the analysis to end, and fails the job if it finds vulnerabilities of the
+severities you choose.
+
+## Usage
+
+1. Import the repository in the CodeClarity web app once. The action cannot do
+   it, because the GitHub integration belongs to a user.
+1. As an organization admin, create an Organization token of scope `analyze` on
+   the organization's tokens page.
+1. In the GitHub repository, store the token as the secret `CODECLARITY_TOKEN`,
+   and the instance and organization as the variables `CODECLARITY_URL` and
+   `CODECLARITY_ORG`.
+
+```yaml
+- uses: CodeClarityCE/codeclarity-action@<version>
+  env:
+    CODECLARITY_URL: ${{ vars.CODECLARITY_URL }}
+    CODECLARITY_ORG: ${{ vars.CODECLARITY_ORG }}
+    CODECLARITY_TOKEN: ${{ secrets.CODECLARITY_TOKEN }}
+  with:
+    branch: ${{ github.head_ref || github.ref_name }}
+    serverUrl: ${{ github.server_url }}
+    projectName: ${{ github.repository }}
+    analyzerName: Default Analyzer
+    failOnMedium: false
+    failOnLow: false
+    failOnInfo: false
+```
+
+Every `failOn` input is `true` unless you set it. `failOnInfo` covers
+vulnerabilities of severity none and those without a score.
+
+| Variable            | Value                                                             |
+| ------------------- | ----------------------------------------------------------------- |
+| `CODECLARITY_URL`   | The instance's API, such as `https://codeclarity.example.com/api` |
+| `CODECLARITY_ORG`   | The organization's ID                                             |
+| `CODECLARITY_TOKEN` | The Organization token                                            |
+
+These are the variables the `codeclarity` CLI reads. For an instance with a
+private CA, point `NODE_EXTRA_CA_CERTS` at the CA certificate.
+
+### Limits
+
+- A branch name can have at most 25 characters, because the API stores no more.
+- GitHub gives no secrets to pull requests from forks, so the action fails
+  there. Skip it for them, and do not switch to `pull_request_target`.
+- If several members imported the repository, the action uses the oldest
+  project.
+
+## Upgrading from v0
+
+- Replace `EMAIL`, `PASSWORD` and `DOMAIN` with the three variables above.
+  Current CodeClarity versions no longer accept an email and password here.
+- Import the repository in the web app if it is not a project yet: the action no
+  longer imports it.
+- `failOnInfo` now works, and is `true` unless you set it. It had no effect
+  before, so a passing job can start to fail.
+- The `failOn` inputs accept only `true` or `false`. Any other value is an
+  error; it used to mean `false`.
+
+## Development
+
+```sh
+npm ci
+npm run ci-test   # the tests stub the API, so they need no instance
+npm run package   # rebuilds dist/, which is committed
+```

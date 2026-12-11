@@ -1,552 +1,386 @@
-/**
- * Waits for a number of milliseconds.
- *
- * @param email Email of the user that trigers the analysis.
- * @param password Password of the user that trigers the analysis.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function authenticate(
-  email: string,
-  password: string,
-  domain: string
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    // Perform an HTTP POST request using fetch
-    const requestBody = {
-      email: email,
-      password: password
-    }
-
-    interface responseBody {
-      data: {
-        token: string
-      }
-    }
-
-    fetch(`https://${domain}/api/auth/authenticate`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json'
-      },
-      body: JSON.stringify(requestBody)
-    })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Authentication failed with status ${response.status}`
-          )
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const token = (data as responseBody).data?.token
-        if (!token) {
-          throw new Error('Authentication failed: no token received')
-        }
-        resolve(token)
-      })
-      .catch((error) => {
-        console.error('Error during authentication:', error)
-        reject(
-          error instanceof Error ? error : new Error('Failed to authenticate')
-        )
-      })
-  })
+/** The part of a CodeClarity instance one Organization token can reach. */
+export interface Connection {
+  /** The API's base URL, such as https://codeclarity.example.com/api. */
+  url: string
+  organizationId: string
+  token: string
 }
 
-/**
- * Waits for a number of milliseconds.
- *
- * @param token User's token.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function getUser(token: string, domain: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    interface responseBody {
-      data: {
-        id: string
-      }
-    }
-
-    fetch(`https://${domain}/api/auth/user`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`
-      }
-    })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(`Failed to get user with status ${response.status}`)
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const userId = (data as responseBody).data?.id
-        if (!userId) {
-          throw new Error('Failed to get user: no user ID received')
-        }
-        resolve(userId)
-      })
-      .catch((error) => {
-        console.error('Error getting user:', error)
-        reject(error instanceof Error ? error : new Error('Failed to get user'))
-      })
-  })
+interface Plugin {
+  name: string
+  config?: Record<string, unknown> | null
 }
 
-/**
- * Waits for a number of milliseconds.
- *
- * @param token User's token.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function getOrganization(
-  token: string,
-  domain: string
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    interface Organization {
-      organization: {
-        id: string
-      }
-    }
-
-    interface responseBody {
-      data: Array<Organization>
-    }
-
-    fetch(`https://${domain}/api/org`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`
-      }
-    })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to get organization with status ${response.status}`
-          )
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const orgId = (data as responseBody).data?.[0]?.organization?.id
-        if (!orgId) {
-          throw new Error('Failed to get organization: no organization found')
-        }
-        resolve(orgId)
-      })
-      .catch((error) => {
-        console.error('Error getting organization:', error)
-        reject(
-          error instanceof Error
-            ? error
-            : new Error('Failed to get organization')
-        )
-      })
-  })
+export interface Analyzer {
+  id: string
+  name: string
+  steps: Plugin[][]
 }
 
-/**
- * Waits for a number of milliseconds.
- *
- * @param token User's token.
- * @param organizationId Organization's ID.
- * @param projectName Project to analyze name.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function getProject(
-  token: string,
-  organizationId: string,
-  projectName: string,
-  domain: string
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    interface Project {
-      id: string
-    }
-
-    interface responseBody {
-      data: Array<Project>
-    }
-
-    fetch(
-      `https://${domain}/api/org/${organizationId}/projects?search_key=${projectName}`,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${token}`
-        }
-      }
-    )
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to get project with status ${response.status}`
-          )
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const projectId = (data as responseBody).data?.[0]?.id
-        // Return empty string if project not found (will trigger import)
-        resolve(projectId || '')
-      })
-      .catch((error) => {
-        console.error('Error getting project:', error)
-        reject(
-          error instanceof Error ? error : new Error('Failed to get project')
-        )
-      })
-  })
+interface Project {
+  id: string
+  url: string
 }
 
-/**
- * Waits for a number of milliseconds.
- *
- * @param token User's token.
- * @param organizationId Organization's ID.
- * @param analyzerName Project to analyze name.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function getAnalyzer(
-  token: string,
-  organizationId: string,
-  analyzerName: string,
-  domain: string
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    interface responseBody {
-      data: {
-        id: string
-      }
-    }
-
-    fetch(
-      `https://${domain}/api/org/${organizationId}/analyzers/name?analyzer_name=${analyzerName}`,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${token}`
-        }
-      }
-    )
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to get analyzer with status ${response.status}`
-          )
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const analyzerId = (data as responseBody).data?.id
-        if (!analyzerId) {
-          throw new Error(
-            `Failed to get analyzer: analyzer '${analyzerName}' not found`
-          )
-        }
-        resolve(analyzerId)
-      })
-      .catch((error) => {
-        console.error('Error getting analyzer:', error)
-        reject(
-          error instanceof Error ? error : new Error('Failed to get analyzer')
-        )
-      })
-  })
+interface Page<T> {
+  data: T[]
+  total_pages: number
 }
 
-/**
- * Waits for a number of milliseconds.
- *
- * @param token User's token.
- * @param organizationId Organization's ID.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function getGithuIntegration(
-  token: string,
-  organizationId: string,
-  domain: string
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    interface Integration {
-      id: string
-      integration_type: string
-      integration_provider: string
-    }
-
-    interface responseBody {
-      data: Array<Integration>
-    }
-
-    fetch(`https://${domain}/api/org/${organizationId}/integrations/vcs`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`
-      }
-    })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to get integrations with status ${response.status}`
-          )
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const integrations = (data as responseBody).data
-        if (!integrations || !Array.isArray(integrations)) {
-          throw new Error('Failed to get integrations: invalid response')
-        }
-        for (const integration of integrations) {
-          if (integration.integration_provider === 'GITHUB') {
-            resolve(integration.id)
-            return
-          }
-        }
-        throw new Error(
-          'Failed to get integration: no GitHub integration found'
-        )
-      })
-      .catch((error) => {
-        console.error('Error getting GitHub integration:', error)
-        reject(
-          error instanceof Error
-            ? error
-            : new Error('Failed to get GitHub integration')
-        )
-      })
-  })
+export interface VulnerabilityStats {
+  number_of_critical: number
+  number_of_high: number
+  number_of_medium: number
+  number_of_low: number
+  number_of_none: number
 }
 
-export interface vulnerabilityReponseBody {
-  data: {
-    number_of_critical: number
-    number_of_high: number
-    number_of_medium: number
-    number_of_low: number
-    number_of_none: number
-  }
+export interface VulnerabilityResponse {
+  data: VulnerabilityStats
   status_code: number
 }
 
-/**
- * Waits for a number of milliseconds.
- *
- * @param token User's token.
- * @param organizationId Organization's ID.
- * @param projectId Project's ID.
- * @param analysisId Analysis' ID.
- * @param domain Domain where CodeClarity's instance is located.
- * @returns Resolves with 'done!' after the wait is over.
- */
-export async function getResult(
-  token: string,
-  organizationId: string,
-  projectId: string,
-  analysisId: string,
-  domain: string
-): Promise<vulnerabilityReponseBody> {
-  return new Promise((resolve, reject) => {
-    if (!analysisId) {
-      reject(new Error('Failed to get results: analysisId is required'))
-      return
-    }
+/** The longest branch name the API stores. */
+const MAX_BRANCH_LENGTH = 25
 
-    fetch(
-      `https://${domain}/api/org/${organizationId}/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?workspace=.`,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Authorization: `Bearer ${token}`
-        }
-      }
+/** An error answer of the API. */
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message)
+  }
+}
+
+/** An analysis that ended without results. */
+class AnalysisFailed extends Error {}
+
+const ENDED_WELL = ['completed', 'finished', 'success']
+const ENDED_BADLY = ['failed', 'failure', 'cancelled']
+
+/**
+ * Calls a route of the organization and returns its JSON answer.
+ *
+ * @param connection The instance, organization and token.
+ * @param action What the call does, for the error message.
+ * @param path The route under /org/<id>.
+ * @param body The JSON body; a call with one is a POST.
+ * @returns The decoded answer.
+ */
+async function call<T>(
+  connection: Connection,
+  action: string,
+  path: string,
+  body?: unknown
+): Promise<T> {
+  const org = encodeURIComponent(connection.organizationId)
+  const url = `${connection.url.replace(/\/+$/, '')}/org/${org}${path}`
+  let response: Response
+  try {
+    response = await fetch(url, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${connection.token}`,
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    })
+  } catch (error) {
+    // fetch only says "fetch failed"; its cause names the refused connection
+    // or the certificate.
+    const { message, cause } = error as Error
+    const reason = cause instanceof Error ? cause.message || message : message
+    throw new Error(
+      `Could not ${action}: cannot reach ${connection.url}: ${reason}`,
+      { cause: error }
     )
-      .then((response) => {
-        if (!response.ok) {
-          // Return status code for retry logic in main.ts
-          resolve({
-            data: {} as vulnerabilityReponseBody['data'],
-            status_code: response.status
-          })
-          return null
-        }
-        return response.json()
-      })
-      .then((data) => {
-        if (data === null) return
-        const result = data as vulnerabilityReponseBody
-        if (!result.data) {
-          throw new Error('Failed to get results: invalid response format')
-        }
-        resolve(result)
-      })
-      .catch((error) => {
-        console.error('Error getting results:', error)
-        reject(
-          error instanceof Error ? error : new Error('Failed to get results')
-        )
-      })
-  })
+  }
+  if (response.ok) {
+    try {
+      return (await response.json()) as T
+    } catch (error) {
+      throw new Error(
+        `Could not ${action}: ${connection.url} did not answer with JSON. Check that CODECLARITY_URL is the API's address, such as https://codeclarity.example.com/api`,
+        { cause: error }
+      )
+    }
+  }
+
+  const answer = (await response.json().catch(() => ({}))) as {
+    error_message?: string
+  }
+  let reason = `HTTP ${response.status}`
+  if (answer.error_message) reason = `${answer.error_message} (${reason})`
+  if (response.status === 401) {
+    reason += '. Check that the Organization token has not expired'
+  } else if (response.status === 403) {
+    reason +=
+      '. The Organization token needs the analyze scope in this organization'
+  }
+  throw new ApiError(`Could not ${action}: ${reason}`, response.status)
 }
 
 /**
- * Waits for a number of milliseconds.
+ * Reads every page of a paginated route.
  *
- * @param token User's token.
- * @param domain Domain where CodeClarity's instance is located.
- * @param organizationID Organization ID.
- * @param integrationID Integration ID.
- * @returns Resolves with 'done!' after the wait is over.
+ * @param connection The instance, organization and token.
+ * @param action What the call does, for the error message.
+ * @param path The route under /org/<id>.
+ * @param query Extra query parameters.
+ * @returns The items of all pages.
  */
-export async function importProject(
-  token: string,
+async function all<T>(
+  connection: Connection,
+  action: string,
+  path: string,
+  query: Record<string, string> = {}
+): Promise<T[]> {
+  const items: T[] = []
+  for (let page = 0; ; page++) {
+    const params = new URLSearchParams({
+      ...query,
+      page: `${page}`,
+      entries_per_page: '100'
+    })
+    const answer = await call<Page<T>>(connection, action, `${path}?${params}`)
+    items.push(...answer.data)
+    if (page + 1 >= answer.total_pages) return items
+  }
+}
+
+/**
+ * Finds the project imported from a repository.
+ *
+ * @param connection The instance, organization and token.
+ * @param serverUrl The git server, with or without https://.
+ * @param projectName The repository's owner/name.
+ * @returns The project's id.
+ */
+export async function getProject(
+  connection: Connection,
   serverUrl: string,
-  domain: string,
-  organizationID: string,
-  integrationID: string,
   projectName: string
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    // Perform an HTTP POST request using fetch
-    const requestBody = {
-      integration_id: integrationID,
-      url: `${serverUrl}/${projectName}`,
-      name: projectName,
-      description: 'Imported by Github Action'
-    }
-
-    interface responseBody {
-      id: string
-      status_message: string
-    }
-
-    fetch(`https://${domain}/api/org/${organizationID}/projects`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${token}`
-      },
-      body: JSON.stringify(requestBody)
-    })
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            `Failed to import project with status ${response.status}`
-          )
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const projectId = (data as responseBody).id
-        if (!projectId) {
-          throw new Error('Failed to import project: no project ID returned')
-        }
-        resolve(projectId)
-      })
-      .catch((error) => {
-        console.error('Error importing project:', error)
-        reject(
-          error instanceof Error ? error : new Error('Failed to import project')
-        )
-      })
-  })
+  const server = /^https?:\/\//.test(serverUrl)
+    ? serverUrl
+    : `https://${serverUrl}`
+  const url = `${server.replace(/\/+$/, '')}/${projectName}`
+  // Compared here: the API's search is case sensitive and matches part of a name.
+  const projects = await all<Project>(connection, 'list projects', '/projects')
+  // Each member who imports a repository gets a project of their own. The list
+  // is newest first; take the oldest, so a later import does not change which
+  // project's exceptions apply.
+  const project = projects
+    .filter((p) => p.url.toLowerCase() === url.toLowerCase())
+    .at(-1)
+  if (!project) {
+    throw new Error(
+      `No project for ${url} in this organization. Import the repository once in the CodeClarity web app: an Organization token cannot import it`
+    )
+  }
+  return project.id
 }
 
 /**
- * Waits for a number of milliseconds.
+ * Throws for a branch the API cannot analyze, which it answers with a bare 500.
  *
- * @param token User's token.
- * @param domain Domain where CodeClarity's instance is located.
- * @param organizationID Organization ID.
- * @param projectID Project ID.
- * @param analyzerID Analyzer ID.
- * @param branchName Branch to analyze.
- * @returns Resolves with 'done!' after the wait is over.
+ * @param branch The branch to analyze.
+ */
+export function assertBranchFits(branch: string): void {
+  const length = [...branch].length
+  if (length > MAX_BRANCH_LENGTH) {
+    throw new Error(
+      `CodeClarity cannot analyze branch ${branch}: its name has ${length} characters, and the API stores at most ${MAX_BRANCH_LENGTH}`
+    )
+  }
+}
+
+/**
+ * Finds an analyzer by name or id.
+ *
+ * @param connection The instance, organization and token.
+ * @param wanted The analyzer's name or id.
+ * @returns The analyzer.
+ */
+export async function getAnalyzer(
+  connection: Connection,
+  wanted: string
+): Promise<Analyzer> {
+  const analyzers = await all<Analyzer>(
+    connection,
+    'list analyzers',
+    '/analyzers'
+  )
+  const analyzer = analyzers.find((a) => a.id === wanted || a.name === wanted)
+  if (!analyzer) {
+    const names = analyzers.map((a) => `"${a.name}"`).join(', ')
+    throw new Error(`No analyzer "${wanted}"; the organization has ${names}`)
+  }
+  return analyzer
+}
+
+/**
+ * Configures each plugin that takes options, as the codeclarity CLI does.
+ *
+ * @param analyzer The analyzer to run.
+ * @param source Where the instance keeps the project's source.
+ * @param branch The branch to analyze.
+ * @returns The options by plugin name.
+ */
+function pluginConfig(
+  analyzer: Analyzer,
+  source: string,
+  branch: string
+): Record<string, Record<string, unknown>> {
+  const config: Record<string, Record<string, unknown>> = {}
+  for (const plugin of analyzer.steps.flat()) {
+    if (Object.keys(plugin.config ?? {}).length === 0) continue
+    if (plugin.name.endsWith('-sbom')) {
+      config[plugin.name] = { branch, project: source }
+    } else if (plugin.name === 'license-finder') {
+      config[plugin.name] = { licensePolicy: [] }
+    } else if (plugin.name === 'codeql') {
+      config[plugin.name] = { project: source }
+    } else if (plugin.name !== 'vuln-finder') {
+      // vuln-finder's only option, vulnerability policies, is retired.
+      config[plugin.name] = {}
+    }
+  }
+  return config
+}
+
+/**
+ * Starts an analysis of a project's branch.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analyzer The analyzer to run.
+ * @param branch The branch to analyze.
+ * @returns The analysis's id.
  */
 export async function startAnalysis(
-  token: string,
-  domain: string,
-  organizationID: string,
-  projectID: string,
-  analyzerID: string,
-  branchName: string
+  connection: Connection,
+  projectId: string,
+  analyzer: Analyzer,
+  branch: string
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    // Perform an HTTP POST request using fetch
-    const requestBody = {
-      analyzer_id: analyzerID,
-      branch: branchName,
-      config: {
-        'js-sbom': {
-          branch: branchName,
-          project: `${organizationID}/projects/${projectID}/${branchName}`
-        },
-        'license-finder': {
-          licensePolicy: []
-        }
-      }
+  const source = `${connection.organizationId}/projects/${projectId}/${branch}`
+  const answer = await call<{ id?: string }>(
+    connection,
+    'start the analysis',
+    `/projects/${projectId}/analyses`,
+    {
+      analyzer_id: analyzer.id,
+      branch,
+      config: pluginConfig(analyzer, source, branch)
     }
+  )
+  if (!answer.id) {
+    throw new Error('Could not start the analysis: no analysis ID returned')
+  }
+  return answer.id
+}
 
-    interface responseBody {
-      id: string
-    }
+/** How long waitForAnalysis waits, in milliseconds. */
+export interface Timing {
+  /** The longest wait for the analysis to end. */
+  timeout: number
+  /** The wait before the second check; it doubles up to maxInterval. */
+  interval: number
+  maxInterval: number
+  /** The wait after the analysis ended, before its results are read. */
+  settle: number
+}
 
-    interface errorResponseBody {
-      message?: string
-      error?: string
-    }
+const DEFAULT_TIMING: Timing = {
+  timeout: 30 * 60_000,
+  interval: 5_000,
+  maxInterval: 30_000,
+  // The API applies exceptions from a sweep that runs every 10 seconds.
+  settle: 15_000
+}
 
-    fetch(
-      `https://${domain}/api/org/${organizationID}/projects/${projectID}/analyses`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          Authorization: `Bearer ${token}`
-        },
-        body: JSON.stringify(requestBody)
-      }
-    )
-      .then(async (response) => {
-        if (!response.ok) {
-          const errorData = (await response
-            .json()
-            .catch(() => ({}))) as errorResponseBody
-          const errorMessage =
-            errorData.message || errorData.error || `HTTP ${response.status}`
-          throw new Error(`Failed to start analysis: ${errorMessage}`)
-        }
-        return response.json()
-      })
-      .then((data) => {
-        const analysisId = (data as responseBody).id
-        if (!analysisId) {
-          throw new Error('Failed to start analysis: no analysis ID returned')
-        }
-        resolve(analysisId)
-      })
-      .catch((error) => {
-        console.error('Error starting analysis:', error)
-        reject(
-          error instanceof Error ? error : new Error('Failed to start analysis')
+/** Checks in a row that may fail before the wait is given up. */
+const MAX_FAILED_CHECKS = 5
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * Waits until an analysis ends and its exceptions apply. Throws if the analysis
+ * fails or takes too long. An unreachable API or a server error is tried again.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param timing How long to wait.
+ */
+export async function waitForAnalysis(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  timing: Timing = DEFAULT_TIMING
+): Promise<void> {
+  const deadline = Date.now() + timing.timeout
+  let interval = timing.interval
+  let status = 'requested'
+  let failedChecks = 0
+  for (;;) {
+    try {
+      const { data } = await call<{
+        data: { status: string; failure_reason?: string | null }
+      }>(
+        connection,
+        'read the analysis',
+        `/projects/${projectId}/analyses/${analysisId}`
+      )
+      failedChecks = 0
+      status = data.status
+      if (ENDED_WELL.includes(status)) return await sleep(timing.settle)
+      if (ENDED_BADLY.includes(status)) {
+        const reason = data.failure_reason ? `: ${data.failure_reason}` : ''
+        throw new AnalysisFailed(
+          `Analysis ${analysisId} ended as ${status}${reason}`
         )
-      })
-  })
+      }
+    } catch (error) {
+      if (error instanceof AnalysisFailed) throw error
+      if (error instanceof ApiError && error.status < 500) throw error
+      failedChecks++
+      if (failedChecks >= MAX_FAILED_CHECKS) throw error
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Analysis ${analysisId} is still ${status} after ${timing.timeout / 60_000} minutes`
+      )
+    }
+    await sleep(interval)
+    interval = Math.min(2 * interval, timing.maxInterval)
+  }
+}
+
+/**
+ * Reads how many vulnerabilities of each severity an ended analysis found.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns The API's answer.
+ */
+export async function getResult(
+  connection: Connection,
+  projectId: string,
+  analysisId: string
+): Promise<VulnerabilityResponse> {
+  const result = await call<VulnerabilityResponse>(
+    connection,
+    'read the results',
+    `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?workspace=.`
+  )
+  if (typeof result.data?.number_of_critical !== 'number') {
+    throw new Error('Could not read the results: unexpected answer')
+  }
+  return result
 }

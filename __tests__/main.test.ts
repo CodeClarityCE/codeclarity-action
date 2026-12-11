@@ -1,120 +1,186 @@
 /**
- * Unit tests for the action's main functionality, src/main.ts
- *
- * To mock dependencies in ESM, you can create fixtures that export mock
- * functions and objects. For example, the core module is mocked in this test,
- * so that the actual '@actions/core' module is not imported.
+ * Unit tests for src/main.ts: a whole run against a stubbed API.
  */
 import { jest } from '@jest/globals'
+import { stubApi } from '../__fixtures__/api.js'
 import * as core from '../__fixtures__/core.js'
-import {
-  authenticate,
-  getUser,
-  getOrganization,
-  getProject,
-  getAnalyzer,
-  getGithuIntegration,
-  getResult,
-  importProject,
-  startAnalysis
-} from '../__fixtures__/codeclarity.js'
-import { vulnerabilityReponseBody } from '../src/codeclarity.js'
 
 // Mocks should be declared before the module being tested is imported.
 jest.unstable_mockModule('@actions/core', () => core)
-jest.unstable_mockModule('../src/codeclarity.js', () => ({
-  authenticate,
-  getUser,
-  getOrganization,
-  getProject,
-  getAnalyzer,
-  getGithuIntegration,
-  getResult,
-  importProject,
-  startAnalysis
-}))
-
-// The module being tested should be imported dynamically. This ensures that the
-// mocks are used in place of any actual dependencies.
 const { run } = await import('../src/main.js')
 
-describe('main.ts', () => {
-  beforeEach(() => {
-    // Set the action's inputs as return values from core.getInput().
-    core.getInput.mockImplementation(() => '500')
-    core.getInput.mockImplementation(() => '500')
-    core.getInput.mockImplementation(() => '500')
-    core.getInput.mockImplementation(() => '500')
+const org = '/api/org/org-1'
+const timing = { timeout: 1000, interval: 1, maxInterval: 1, settle: 0 }
+const none = { critical: 0, high: 0, medium: 0, low: 0, none: 0 }
 
-    process.env.EMAIL = 'john.doe@codeclarity.io'
-    process.env.PASSWORD = 'ThisIs4Str0ngP4ssW0rd?'
-    // branch
-    // serverUrl
-    // projectName
-    // analyzerName
+let inputs: Record<string, string>
 
-    // Mock the wait function so that it does not actually wait.
-    authenticate.mockImplementation(() => Promise.resolve('done!'))
-    getUser.mockImplementation(() => Promise.resolve('user'))
-    getOrganization.mockImplementation(() => Promise.resolve('user'))
-    getProject.mockImplementation(() => Promise.resolve('user'))
-    getAnalyzer.mockImplementation(() => Promise.resolve('user'))
-    getGithuIntegration.mockImplementation(() => Promise.resolve('user'))
-    importProject.mockImplementation(() => Promise.resolve('user'))
-    startAnalysis.mockImplementation(() => Promise.resolve('user'))
-
-    const test: vulnerabilityReponseBody = {
-      data: {
-        number_of_critical: 0,
-        number_of_high: 0,
-        number_of_medium: 0,
-        number_of_low: 0,
-        number_of_none: 0
-      },
-      status_code: 200
+/** Stubs a run whose analysis passes through these statuses to these counts. */
+function stubRun(counts = none, statuses = ['started', 'completed']) {
+  return stubApi({
+    [`GET ${org}/projects`]: {
+      body: {
+        data: [{ id: 'p', url: 'https://github.com/acme/api' }],
+        total_pages: 1
+      }
+    },
+    [`GET ${org}/analyzers`]: {
+      body: {
+        data: [{ id: 'a', name: 'Default Analyzer', steps: [] }],
+        total_pages: 1
+      }
+    },
+    [`POST ${org}/projects/p/analyses`]: { status: 201, body: { id: 'an' } },
+    [`GET ${org}/projects/p/analyses/an`]: statuses.map((status) => ({
+      body: { data: { status } }
+    })),
+    [`GET ${org}/projects/p/analysis/an/vulnerabilities/stats`]: {
+      body: {
+        status_code: 200,
+        data: Object.fromEntries(
+          Object.entries(counts).map(([key, n]) => [`number_of_${key}`, n])
+        )
+      }
     }
-    getResult.mockImplementation(() => Promise.resolve(test))
+  })
+}
+
+describe('main.ts', () => {
+  const env = process.env
+
+  beforeEach(() => {
+    process.env = {
+      ...env,
+      CODECLARITY_URL: 'https://cc.test/api',
+      CODECLARITY_ORG: 'org-1',
+      CODECLARITY_TOKEN: 'test-token'
+    }
+    delete process.env.EMAIL
+    delete process.env.PASSWORD
+    inputs = {
+      branch: 'main',
+      serverUrl: 'https://github.com',
+      projectName: 'acme/api',
+      analyzerName: 'Default Analyzer',
+      failOnCritical: 'false',
+      failOnHigh: 'false',
+      failOnMedium: 'false',
+      failOnLow: 'false',
+      failOnInfo: 'false'
+    }
+    // Like the real ones: an unknown input reads as empty, which no boolean is.
+    core.getInput.mockImplementation((name) => inputs[name] ?? '')
+    core.getBooleanInput.mockImplementation((name) => {
+      const value = inputs[name] ?? ''
+      if (/^(true|True|TRUE)$/.test(value)) return true
+      if (/^(false|False|FALSE)$/.test(value)) return false
+      throw new TypeError(`Not a boolean: ${name}`)
+    })
   })
 
   afterEach(() => {
-    jest.resetAllMocks()
+    process.env = env
+    jest.restoreAllMocks()
   })
 
-  it(
-    'Sets the vulnerabilities output',
-    async () => {
-      await run()
+  it('reads the results only once the analysis has ended', async () => {
+    const calls = stubRun()
 
-      // Verify the time output was set.
-      expect(core.setOutput).toHaveBeenNthCalledWith(
-        1,
-        'vulnerabilities',
-        // Simple regex to match a time string in the format HH:MM:SS.
-        expect.objectContaining({ status_code: 200 })
+    await run(timing)
+
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      `GET ${org}/projects?page=0&entries_per_page=100`,
+      `GET ${org}/analyzers?page=0&entries_per_page=100`,
+      `POST ${org}/projects/p/analyses`,
+      `GET ${org}/projects/p/analyses/an`,
+      `GET ${org}/projects/p/analyses/an`,
+      `GET ${org}/projects/p/analysis/an/vulnerabilities/stats?workspace=.`
+    ])
+  })
+
+  it('sets the vulnerabilities output and masks the token', async () => {
+    stubRun()
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning).not.toHaveBeenCalled()
+    expect(core.setSecret).toHaveBeenCalledWith('test-token')
+    expect(core.setOutput).toHaveBeenCalledWith(
+      'vulnerabilities',
+      expect.objectContaining({
+        status_code: 200,
+        data: expect.objectContaining({ number_of_critical: 0 })
+      })
+    )
+  })
+
+  it.each([
+    ['critical', 'failOnCritical', 'critical'],
+    ['high', 'failOnHigh', 'high'],
+    ['medium', 'failOnMedium', 'medium'],
+    ['low', 'failOnLow', 'low'],
+    ['none', 'failOnInfo', 'info']
+  ])('counts %s and fails on it only with %s', async (key, input, label) => {
+    const message = `CodeClarity found 2 ${label} vulnerabilities`
+    stubRun({ ...none, [key]: 2 })
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([[message]])
+
+    core.warning.mockClear()
+    inputs[input] = 'True'
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([[message]])
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  it('fails without results when the analysis fails', async () => {
+    const calls = stubRun(none, ['started', 'failure'])
+
+    await run(timing)
+
+    expect(core.setFailed).toHaveBeenCalledWith('Analysis an ended as failure')
+    expect(core.setOutput).not.toHaveBeenCalled()
+    expect(calls.some((call) => call.path.includes('/stats'))).toBe(false)
+  })
+
+  it.each([
+    ['failOnHigh', 'yes', 'Not a boolean: failOnHigh'],
+    [
+      'branch',
+      'feat/a-branch-name-that-is-too-long',
+      'the API stores at most 25'
+    ]
+  ])(
+    'refuses a wrong %s before calling the API',
+    async (name, value, error) => {
+      const calls = stubRun()
+      inputs[name] = value
+
+      await run(timing)
+
+      expect(calls).toHaveLength(0)
+      expect(core.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining(error)
       )
-    },
-    1000 * 60
+    }
   )
 
-  it(
-    'Sets a failed status',
-    async () => {
-      // Clear the getInput mock and return an invalid value.
-      core.getInput.mockClear().mockReturnValueOnce('this is not a number')
+  it('names the missing variables and the retired ones', async () => {
+    const calls = stubRun()
+    delete process.env.CODECLARITY_ORG
+    delete process.env.CODECLARITY_TOKEN
+    process.env.EMAIL = 'someone@example.com'
 
-      // Clear the wait mock and return a rejected promise.
-      authenticate
-        .mockClear()
-        .mockRejectedValueOnce(new Error('milliseconds is not a number'))
+    await run(timing)
 
-      await run()
-
-      // Verify that the action was marked as failed.
-      expect(core.setFailed).toHaveBeenNthCalledWith(
-        1,
-        'milliseconds is not a number'
-      )
-    },
-    1000 * 60
-  )
+    expect(calls).toHaveLength(0)
+    expect(core.setFailed).toHaveBeenCalledWith(
+      'Missing environment variables: CODECLARITY_ORG, CODECLARITY_TOKEN. EMAIL, PASSWORD and DOMAIN are no longer used: sign in with an Organization token'
+    )
+  })
 })

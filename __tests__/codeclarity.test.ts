@@ -1,50 +1,268 @@
 /**
- * Unit tests for src/wait.ts
+ * Unit tests for src/codeclarity.ts, against a stubbed API.
  */
+import { jest } from '@jest/globals'
+import { stubApi, UNREACHABLE } from '../__fixtures__/api.js'
 import {
-  authenticate,
+  assertBranchFits,
   getAnalyzer,
-  getUser,
-  getOrganization,
-  getProject
+  getProject,
+  getResult,
+  startAnalysis,
+  waitForAnalysis
 } from '../src/codeclarity.js'
 
+const connection = {
+  url: 'https://cc.test/api/',
+  organizationId: 'org-1',
+  token: 'test-token'
+}
+const org = '/api/org/org-1'
+const page = (data: unknown[], total_pages = 1) => ({
+  body: { data, total_pages }
+})
+
 describe('codeclarity.ts', () => {
-  it('Tries to authenticate', async () => {
-    const email = process.env.EMAIL || 'john.doe@codeclarity.io'
-    const password = process.env.PASSWORD || 'ThisIs4Str0ngP4ssW0rd?'
-    const domain = process.env.DOMAIN || 'localhost'
-    const projectName = 'CodeClarityCE/frontend'
-    const analyzerName = 'JavaScript Analyzer'
+  afterEach(() => {
+    jest.restoreAllMocks()
+  })
 
-    const userToken = await authenticate(email, password, domain)
+  it('sends the Organization token as a bearer', async () => {
+    const calls = stubApi({
+      [`GET ${org}/analyzers`]: page([{ id: 'a', name: 'A', steps: [] }])
+    })
 
-    expect(userToken).toBeDefined()
+    await getAnalyzer(connection, 'A')
 
-    // Retrieve User
-    const userId = await getUser(userToken, domain)
-    expect(userId).toBeDefined()
+    expect(calls[0].authorization).toBe('Bearer test-token')
+  })
 
-    // Retrieve organization
-    const organizationId = await getOrganization(userToken, domain)
-    expect(userId).toBeDefined()
+  it('picks the project of exactly that repository, on any page', async () => {
+    const calls = stubApi({
+      [`GET ${org}/projects`]: [
+        page(
+          [
+            { id: 'upload', url: '' },
+            { id: 'docs', url: 'https://github.com/acme/api-docs' }
+          ],
+          2
+        ),
+        page([{ id: 'api', url: 'https://github.com/Acme/api' }], 2)
+      ]
+    })
 
-    // Retrieve project
-    const projectId = await getProject(
-      userToken,
-      organizationId,
-      projectName,
-      domain
+    await expect(
+      getProject(connection, 'github.com', 'acme/api')
+    ).resolves.toBe('api')
+    expect(calls).toHaveLength(2)
+  })
+
+  it('accepts a server URL with a scheme', async () => {
+    stubApi({
+      [`GET ${org}/projects`]: page([
+        { id: 'api', url: 'https://github.com/acme/api' }
+      ])
+    })
+
+    await expect(
+      getProject(connection, 'https://github.com', 'acme/api')
+    ).resolves.toBe('api')
+  })
+
+  it('says to import a repository that has no project', async () => {
+    stubApi({
+      [`GET ${org}/projects`]: page([
+        { id: 'docs', url: 'https://github.com/acme/api-docs' }
+      ])
+    })
+
+    await expect(
+      getProject(connection, 'github.com', 'acme/api')
+    ).rejects.toThrow('Import the repository once in the CodeClarity web app')
+  })
+
+  it('names the analyzers when the wanted one is missing', async () => {
+    stubApi({
+      [`GET ${org}/analyzers`]: page([
+        { id: 'a', name: 'Default Analyzer', steps: [] }
+      ])
+    })
+
+    await expect(getAnalyzer(connection, 'Nope')).rejects.toThrow(
+      'No analyzer "Nope"; the organization has "Default Analyzer"'
     )
-    expect(projectId).toBeDefined()
+  })
 
-    const result = await getAnalyzer(
-      userToken,
-      organizationId,
-      analyzerName,
-      domain
+  it('configures every plugin of the analyzer that takes options', async () => {
+    const calls = stubApi({
+      [`POST ${org}/projects/p/analyses`]: { status: 201, body: { id: 'an' } }
+    })
+    const analyzer = {
+      id: 'a',
+      name: 'A',
+      steps: [
+        [
+          { name: 'js-sbom', config: { branch: {} } },
+          { name: 'php-sbom', config: { branch: {} } }
+        ],
+        [
+          { name: 'vuln-finder', config: { vulnerabilityPolicy: {} } },
+          { name: 'license-finder', config: { licensePolicy: {} } },
+          { name: 'no-options', config: {} }
+        ]
+      ]
+    }
+
+    await expect(
+      startAnalysis(connection, 'p', analyzer, 'main')
+    ).resolves.toBe('an')
+
+    const sbom = { branch: 'main', project: 'org-1/projects/p/main' }
+    expect(calls[0].body).toEqual({
+      analyzer_id: 'a',
+      branch: 'main',
+      config: {
+        'js-sbom': sbom,
+        'php-sbom': sbom,
+        'license-finder': { licensePolicy: [] }
+      }
+    })
+  })
+
+  it('explains a token without the analyze scope', async () => {
+    stubApi({
+      [`POST ${org}/projects/p/analyses`]: {
+        status: 403,
+        body: { error_message: 'Token scope too narrow' }
+      }
+    })
+
+    await expect(
+      startAnalysis(connection, 'p', { id: 'a', name: 'A', steps: [] }, 'main')
+    ).rejects.toThrow(
+      'Could not start the analysis: Token scope too narrow (HTTP 403). The Organization token needs the analyze scope'
+    )
+  })
+
+  it('names the reason when the API cannot be reached', async () => {
+    stubApi({ [`GET ${org}/analyzers`]: UNREACHABLE })
+
+    await expect(getAnalyzer(connection, 'A')).rejects.toThrow(
+      'Could not list analyzers: cannot reach https://cc.test/api/: connect ECONNREFUSED'
+    )
+  })
+
+  it('points at CODECLARITY_URL when the answer is a web page', async () => {
+    stubApi({ [`GET ${org}/analyzers`]: { body: '<!doctype html>' } })
+
+    await expect(getAnalyzer(connection, 'A')).rejects.toThrow(
+      "Check that CODECLARITY_URL is the API's address"
+    )
+  })
+
+  it('picks the oldest of several projects of one repository', async () => {
+    stubApi({
+      [`GET ${org}/projects`]: page([
+        { id: 'newest', url: 'https://github.com/acme/api' },
+        { id: 'oldest', url: 'https://github.com/acme/api' },
+        { id: 'other', url: 'https://github.com/acme/web' }
+      ])
+    })
+
+    await expect(
+      getProject(connection, 'github.com', 'acme/api')
+    ).resolves.toBe('oldest')
+  })
+
+  it('refuses a branch name the API cannot store', () => {
+    expect(() => assertBranchFits('a'.repeat(25))).not.toThrow()
+    expect(() => assertBranchFits('a'.repeat(26))).toThrow(
+      'its name has 26 characters, and the API stores at most 25'
+    )
+  })
+
+  describe('waitForAnalysis', () => {
+    const route = `GET ${org}/projects/p/analyses/an`
+    const status = (value: string, failure_reason?: string) => ({
+      body: { data: { status: value, failure_reason } }
+    })
+    const broken = { status: 502, body: {} }
+    const timing = { timeout: 1000, interval: 1, maxInterval: 2, settle: 0 }
+    const wait = (changes = {}) =>
+      waitForAnalysis(connection, 'p', 'an', { ...timing, ...changes })
+
+    it('waits until the analysis ends', async () => {
+      const calls = stubApi({
+        [route]: [status('requested'), status('started'), status('completed')]
+      })
+
+      await wait()
+
+      expect(calls).toHaveLength(3)
+    })
+
+    it('waits for exceptions to apply after the analysis ended', async () => {
+      stubApi({ [route]: status('completed') })
+      const start = performance.now()
+
+      await wait({ settle: 50 })
+
+      expect(performance.now() - start).toBeGreaterThanOrEqual(45)
+    })
+
+    it.each(['failure', 'failed', 'cancelled'])(
+      'throws with the reason when it ends as %s',
+      async (value) => {
+        stubApi({ [route]: status(value, 'branch not found') })
+
+        await expect(wait()).rejects.toThrow(
+          `Analysis an ended as ${value}: branch not found`
+        )
+      }
     )
 
-    expect(result).toBeDefined()
+    it('throws when it takes too long', async () => {
+      stubApi({ [route]: status('started') })
+
+      await expect(wait({ timeout: 0 })).rejects.toThrow(
+        'Analysis an is still started'
+      )
+    })
+
+    it('goes on after server errors and lost connections', async () => {
+      // Two runs of four failures: only failures in a row count.
+      const four = [broken, UNREACHABLE, broken, UNREACHABLE]
+      stubApi({
+        [route]: [...four, status('started'), ...four, status('completed')]
+      })
+
+      await expect(wait()).resolves.toBeUndefined()
+    })
+
+    it('gives up after five failed checks in a row', async () => {
+      const calls = stubApi({ [route]: broken })
+
+      await expect(wait()).rejects.toThrow('HTTP 502')
+      expect(calls).toHaveLength(5)
+    })
+
+    it('stops at once when the token is refused', async () => {
+      const calls = stubApi({ [route]: { status: 401, body: {} } })
+
+      await expect(wait()).rejects.toThrow('HTTP 401')
+      expect(calls).toHaveLength(1)
+    })
+  })
+
+  it('refuses a result without counts', async () => {
+    stubApi({
+      [`GET ${org}/projects/p/analysis/an/vulnerabilities/stats`]: {
+        body: { data: {} }
+      }
+    })
+
+    await expect(getResult(connection, 'p', 'an')).rejects.toThrow(
+      'unexpected answer'
+    )
   })
 })

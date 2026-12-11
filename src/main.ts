@@ -1,185 +1,100 @@
 import * as core from '@actions/core'
 import {
-  authenticate,
+  assertBranchFits,
   getAnalyzer,
-  getGithuIntegration,
-  getOrganization,
   getProject,
   getResult,
-  getUser,
-  importProject,
-  startAnalysis
+  startAnalysis,
+  waitForAnalysis,
+  type Connection,
+  type Timing
 } from './codeclarity.js'
+
+/**
+ * Reads the instance, organization and token from the environment, under the
+ * names the codeclarity CLI uses.
+ *
+ * @returns The connection.
+ */
+function readConnection(): Connection {
+  const names = ['CODECLARITY_URL', 'CODECLARITY_ORG', 'CODECLARITY_TOKEN']
+  const missing = names.filter((name) => !process.env[name])
+  if (missing.length > 0) {
+    let message = `Missing environment variables: ${missing.join(', ')}`
+    if (process.env.EMAIL || process.env.PASSWORD) {
+      message +=
+        '. EMAIL, PASSWORD and DOMAIN are no longer used: sign in with an Organization token'
+    }
+    throw new Error(message)
+  }
+  const [url, organizationId, token] = names.map((name) => process.env[name]!)
+  core.setSecret(token)
+  return { url, organizationId, token }
+}
 
 /**
  * The main function for the action.
  *
+ * @param timing How long to wait for the analysis; the tests shorten it.
  * @returns Resolves when the action is complete.
  */
-export async function run(): Promise<void> {
+export async function run(timing?: Timing): Promise<void> {
   try {
-    const branch: string = core.getInput('branch')
-    const serverUrl: string = core.getInput('serverUrl')
-    let projectName: string = core.getInput('projectName')
-    let analyzerName: string = core.getInput('analyzerName')
-
-    // Debug logs are only output if the `ACTIONS_STEP_DEBUG` secret is true
-    core.debug(
-      `Analyzing project ${projectName} on branch ${branch} with analyzer ${analyzerName} ...`
-    )
-
-    analyzerName = encodeURIComponent(analyzerName)
-    core.debug(`Sanitized analyzer name is ${analyzerName}`)
-    projectName = encodeURIComponent(projectName)
-    core.debug(`Sanitized analyzer name is ${projectName}`)
-
-    // Log the current timestamp, wait, then log the new timestamp
-    core.debug(new Date().toTimeString())
-
-    // Retrieving information stored in env vars
-    const email = process.env.EMAIL
-    const password = process.env.PASSWORD
-    if (!email || !password) {
-      const error = new Error('email or password env var empty')
-      core.setFailed(error.message)
-      return
+    const connection = readConnection()
+    const branch = core.getInput('branch')
+    const projectName = core.getInput('projectName')
+    // Read before anything starts: a value that is not a boolean throws.
+    const failOn = {
+      critical: core.getBooleanInput('failOnCritical'),
+      high: core.getBooleanInput('failOnHigh'),
+      medium: core.getBooleanInput('failOnMedium'),
+      low: core.getBooleanInput('failOnLow'),
+      info: core.getBooleanInput('failOnInfo')
     }
-    const domain = process.env.DOMAIN || 'platform.codeclarity.io' // Read from environment variable or default
-    core.debug(domain)
+    assertBranchFits(branch)
 
-    // Authenticate
-    const userToken = await authenticate(email, password, domain)
-    core.debug('User token: ' + userToken)
-
-    // Retrieve User
-    const userId = await getUser(userToken, domain)
-    core.debug('User ID: ' + userId)
-
-    // Retrieve organization
-    const organizationId = await getOrganization(userToken, domain)
-    core.debug('Organization ID: ' + organizationId)
-
-    // Retrieve project
-    let projectId = await getProject(
-      userToken,
-      organizationId,
-      projectName,
-      domain
+    const projectId = await getProject(
+      connection,
+      core.getInput('serverUrl'),
+      projectName
     )
-    core.debug('Project ID: ' + projectId)
-
-    if (projectId == '') {
-      // Retrieve integration
-      const integrationId = await getGithuIntegration(
-        userToken,
-        organizationId,
-        domain
-      )
-      core.debug('Integration ID: ' + integrationId)
-
-      projectId = await importProject(
-        userToken,
-        serverUrl,
-        domain,
-        organizationId,
-        integrationId,
-        core.getInput('projectName')
-      )
-      core.debug('Integration ID: ' + projectId)
-    }
-
-    // Retrieve analyzer
-    const analyzerId = await getAnalyzer(
-      userToken,
-      organizationId,
-      analyzerName,
-      domain
+    const analyzer = await getAnalyzer(
+      connection,
+      core.getInput('analyzerName')
     )
-    core.debug('Analyzer ID: ' + analyzerId)
-
-    // Start analysis
     const analysisId = await startAnalysis(
-      userToken,
-      domain,
-      organizationId,
+      connection,
       projectId,
-      analyzerId,
+      analyzer,
       branch
     )
-
-    if (!analysisId) {
-      core.setFailed('Failed to start analysis: no analysis ID returned')
-      return
-    }
-
-    core.debug('Analysis ID: ' + analysisId)
-
-    // Fetch results
-
-    // Wait 15 seconds
-    await new Promise((resolve) => setTimeout(resolve, 15000))
-
-    let result = await getResult(
-      userToken,
-      organizationId,
-      projectId,
-      analysisId,
-      domain
+    core.info(
+      `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
     )
-
-    if (result.status_code === 500) {
-      core.debug('Initial attempt failed. Retrying...')
-      // Wait 30 seconds before retrying
-      await new Promise((resolve) => setTimeout(resolve, 30000))
-      result = await getResult(
-        userToken,
-        organizationId,
-        projectId,
-        analysisId,
-        domain
-      )
-    }
-
-    if (!result.data || typeof result.data.number_of_critical === 'undefined') {
-      core.setFailed(
-        'Failed to get analysis results: invalid response from server'
-      )
-      return
-    }
-
-    core.debug(new Date().toTimeString())
+    await waitForAnalysis(connection, projectId, analysisId, timing)
+    const result = await getResult(connection, projectId, analysisId)
 
     const severityLevels = [
       {
         key: 'critical',
         count: result.data.number_of_critical,
-        fail: core.getInput('failOnCritical') === 'true'
+        fail: failOn.critical
       },
-      {
-        key: 'high',
-        count: result.data.number_of_high,
-        fail: core.getInput('failOnHigh') === 'true'
-      },
+      { key: 'high', count: result.data.number_of_high, fail: failOn.high },
       {
         key: 'medium',
         count: result.data.number_of_medium,
-        fail: core.getInput('failOnMedium') === 'true'
+        fail: failOn.medium
       },
-      {
-        key: 'low',
-        count: result.data.number_of_low,
-        fail: core.getInput('failOnLow') === 'true'
-      },
-      {
-        key: 'none',
-        count: result.data.number_of_none,
-        fail: core.getInput('failOnNone') === 'true'
-      }
+      { key: 'low', count: result.data.number_of_low, fail: failOn.low },
+      // Vulnerabilities of severity none, and those without a score.
+      { key: 'info', count: result.data.number_of_none, fail: failOn.info }
     ]
 
     for (const level of severityLevels) {
       if (level.count > 0) {
-        const message = `CodeClarity found ${level.count} ${level.key} vulnerabilit${level.count !== 1 ? 'ies' : 'y'}`
+        const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities'
+        const message = `CodeClarity found ${level.count} ${level.key} ${noun}`
         if (level.fail) {
           core.setFailed(message)
         } else {
@@ -192,6 +107,6 @@ export async function run(): Promise<void> {
     core.setOutput('vulnerabilities', result)
   } catch (error) {
     // Fail the workflow run if an error occurs
-    if (error instanceof Error) core.setFailed(error.message)
+    core.setFailed(error instanceof Error ? error.message : String(error))
   }
 }

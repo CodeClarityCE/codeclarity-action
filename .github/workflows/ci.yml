@@ -17,10 +17,6 @@ jobs:
   test-typescript:
     name: TypeScript Tests
     runs-on: ubuntu-latest
-    env:
-      EMAIL: ${{ secrets.EMAIL }}
-      PASSWORD: ${{ secrets.PASSWORD }}
-      DOMAIN: ${{ secrets.DOMAIN }}
 
     steps:
       - name: Checkout
@@ -52,11 +48,13 @@ jobs:
 
   test-action:
     name: CodeClarity Actions Test
+    # Runs against a live instance, once the repository variables name one.
+    if: vars.CODECLARITY_URL != ''
     runs-on: ubuntu-latest
     env:
-      EMAIL: ${{ secrets.EMAIL }}
-      PASSWORD: ${{ secrets.PASSWORD }}
-      DOMAIN: ${{ secrets.DOMAIN }}
+      CODECLARITY_URL: ${{ vars.CODECLARITY_URL }}
+      CODECLARITY_ORG: ${{ vars.CODECLARITY_ORG }}
+      CODECLARITY_TOKEN: ${{ secrets.CODECLARITY_TOKEN }}
       # PR source branch, or the pushed branch
       BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
 

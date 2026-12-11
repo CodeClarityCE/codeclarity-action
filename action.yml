@@ -50,7 +50,9 @@ inputs:
     default: 'true'
 
   failOnInfo:
-    description: Fail the action if info vulnerabilities are found
+    description:
+      Fail the action if vulnerabilities of severity none, or without a score,
+      are found
     required: false
     default: 'true'
 
