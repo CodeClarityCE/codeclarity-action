@@ -2,8 +2,9 @@
  * Unit tests for src/codeclarity.ts, against a stubbed API.
  */
 import { jest } from '@jest/globals'
-import { stubApi } from '../__fixtures__/api.js'
+import { stubApi, UNREACHABLE } from '../__fixtures__/api.js'
 import {
+  assertBranchFits,
   getAnalyzer,
   getProject,
   getResult,
@@ -143,37 +144,113 @@ describe('codeclarity.ts', () => {
     )
   })
 
+  it('names the reason when the API cannot be reached', async () => {
+    stubApi({ [`GET ${org}/analyzers`]: UNREACHABLE })
+
+    await expect(getAnalyzer(connection, 'A')).rejects.toThrow(
+      'Could not list analyzers: cannot reach https://cc.test/api/: connect ECONNREFUSED'
+    )
+  })
+
+  it('points at CODECLARITY_URL when the answer is a web page', async () => {
+    stubApi({ [`GET ${org}/analyzers`]: { body: '<!doctype html>' } })
+
+    await expect(getAnalyzer(connection, 'A')).rejects.toThrow(
+      "Check that CODECLARITY_URL is the API's address"
+    )
+  })
+
+  it('picks the oldest of several projects of one repository', async () => {
+    stubApi({
+      [`GET ${org}/projects`]: page([
+        { id: 'newest', url: 'https://github.com/acme/api' },
+        { id: 'oldest', url: 'https://github.com/acme/api' },
+        { id: 'other', url: 'https://github.com/acme/web' }
+      ])
+    })
+
+    await expect(
+      getProject(connection, 'github.com', 'acme/api')
+    ).resolves.toBe('oldest')
+  })
+
+  it('refuses a branch name the API cannot store', () => {
+    expect(() => assertBranchFits('a'.repeat(25))).not.toThrow()
+    expect(() => assertBranchFits('a'.repeat(26))).toThrow(
+      'its name has 26 characters, and the API stores at most 25'
+    )
+  })
+
   describe('waitForAnalysis', () => {
     const route = `GET ${org}/projects/p/analyses/an`
-    const status = (value: string) => ({ body: { data: { status: value } } })
+    const status = (value: string, failure_reason?: string) => ({
+      body: { data: { status: value, failure_reason } }
+    })
+    const broken = { status: 502, body: {} }
+    const timing = { timeout: 1000, interval: 1, maxInterval: 2, settle: 0 }
+    const wait = (changes = {}) =>
+      waitForAnalysis(connection, 'p', 'an', { ...timing, ...changes })
 
     it('waits until the analysis ends', async () => {
       const calls = stubApi({
         [route]: [status('requested'), status('started'), status('completed')]
       })
 
-      await waitForAnalysis(connection, 'p', 'an', {
-        timeoutMs: 1000,
-        intervalMs: 1
-      })
+      await wait()
 
       expect(calls).toHaveLength(3)
     })
 
-    it.each(['failed', 'cancelled'])('throws when it %s', async (value) => {
-      stubApi({ [route]: status(value) })
+    it('waits for exceptions to apply after the analysis ended', async () => {
+      stubApi({ [route]: status('completed') })
+      const start = performance.now()
 
-      await expect(waitForAnalysis(connection, 'p', 'an')).rejects.toThrow(
-        `Analysis an ${value}`
-      )
+      await wait({ settle: 50 })
+
+      expect(performance.now() - start).toBeGreaterThanOrEqual(45)
     })
+
+    it.each(['failure', 'failed', 'cancelled'])(
+      'throws with the reason when it ends as %s',
+      async (value) => {
+        stubApi({ [route]: status(value, 'branch not found') })
+
+        await expect(wait()).rejects.toThrow(
+          `Analysis an ended as ${value}: branch not found`
+        )
+      }
+    )
 
     it('throws when it takes too long', async () => {
       stubApi({ [route]: status('started') })
 
-      await expect(
-        waitForAnalysis(connection, 'p', 'an', { timeoutMs: 0, intervalMs: 1 })
-      ).rejects.toThrow('Analysis an is still started')
+      await expect(wait({ timeout: 0 })).rejects.toThrow(
+        'Analysis an is still started'
+      )
+    })
+
+    it('goes on after server errors and lost connections', async () => {
+      // Two runs of four failures: only failures in a row count.
+      const four = [broken, UNREACHABLE, broken, UNREACHABLE]
+      stubApi({
+        [route]: [...four, status('started'), ...four, status('completed')]
+      })
+
+      await expect(wait()).resolves.toBeUndefined()
+    })
+
+    it('gives up after five failed checks in a row', async () => {
+      const calls = stubApi({ [route]: broken })
+
+      await expect(wait()).rejects.toThrow('HTTP 502')
+      expect(calls).toHaveLength(5)
+    })
+
+    it('stops at once when the token is refused', async () => {
+      const calls = stubApi({ [route]: { status: 401, body: {} } })
+
+      await expect(wait()).rejects.toThrow('HTTP 401')
+      expect(calls).toHaveLength(1)
     })
   })
 

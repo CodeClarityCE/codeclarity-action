@@ -71,7 +71,11 @@ severities you choose.
     analyzerName: Default Analyzer
     failOnMedium: false
     failOnLow: false
+    failOnInfo: false
 ```
+
+Every `failOn` input is `true` unless you set it. `failOnInfo` covers
+vulnerabilities of severity none and those without a score.
 
 | Variable            | Value                                                             |
 | ------------------- | ----------------------------------------------------------------- |
@@ -82,12 +86,24 @@ severities you choose.
 These are the variables the `codeclarity` CLI reads. For an instance with a
 private CA, point `NODE_EXTRA_CA_CERTS` at the CA certificate.
 
+### Limits
+
+- A branch name can have at most 25 characters, because the API stores no more.
+- GitHub gives no secrets to pull requests from forks, so the action fails
+  there. Skip it for them, and do not switch to `pull_request_target`.
+- If several members imported the repository, the action uses the oldest
+  project.
+
 ## Upgrading from v0
 
 - Replace `EMAIL`, `PASSWORD` and `DOMAIN` with the three variables above.
   Current CodeClarity versions no longer accept an email and password here.
 - Import the repository in the web app if it is not a project yet: the action no
   longer imports it.
+- `failOnInfo` now works, and is `true` unless you set it. It had no effect
+  before, so a passing job can start to fail.
+- The `failOn` inputs accept only `true` or `false`. Any other value is an
+  error; it used to mean `false`.
 
 ## Development
 

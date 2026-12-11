@@ -40,6 +40,22 @@ export interface VulnerabilityResponse {
   status_code: number
 }
 
+/** The longest branch name the API stores. */
+const MAX_BRANCH_LENGTH = 25
+
+/** An error answer of the API. */
+class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message)
+  }
+}
+
+/** An analysis that ended without results. */
+class AnalysisFailed extends Error {}
+
 const ENDED_WELL = ['completed', 'finished', 'success']
 const ENDED_BADLY = ['failed', 'failure', 'cancelled']
 
@@ -59,9 +75,10 @@ async function call<T>(
   body?: unknown
 ): Promise<T> {
   const org = encodeURIComponent(connection.organizationId)
-  const response = await fetch(
-    `${connection.url.replace(/\/+$/, '')}/org/${org}${path}`,
-    {
+  const url = `${connection.url.replace(/\/+$/, '')}/org/${org}${path}`
+  let response: Response
+  try {
+    response = await fetch(url, {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         Accept: 'application/json',
@@ -69,9 +86,27 @@ async function call<T>(
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) })
+    })
+  } catch (error) {
+    // fetch only says "fetch failed"; its cause names the refused connection
+    // or the certificate.
+    const { message, cause } = error as Error
+    const reason = cause instanceof Error ? cause.message || message : message
+    throw new Error(
+      `Could not ${action}: cannot reach ${connection.url}: ${reason}`,
+      { cause: error }
+    )
+  }
+  if (response.ok) {
+    try {
+      return (await response.json()) as T
+    } catch (error) {
+      throw new Error(
+        `Could not ${action}: ${connection.url} did not answer with JSON. Check that CODECLARITY_URL is the API's address, such as https://codeclarity.example.com/api`,
+        { cause: error }
+      )
     }
-  )
-  if (response.ok) return (await response.json()) as T
+  }
 
   const answer = (await response.json().catch(() => ({}))) as {
     error_message?: string
@@ -84,7 +119,7 @@ async function call<T>(
     reason +=
       '. The Organization token needs the analyze scope in this organization'
   }
-  throw new Error(`Could not ${action}: ${reason}`)
+  throw new ApiError(`Could not ${action}: ${reason}`, response.status)
 }
 
 /**
@@ -134,15 +169,32 @@ export async function getProject(
   const url = `${server.replace(/\/+$/, '')}/${projectName}`
   // Compared here: the API's search is case sensitive and matches part of a name.
   const projects = await all<Project>(connection, 'list projects', '/projects')
-  const project = projects.find(
-    (p) => p.url.toLowerCase() === url.toLowerCase()
-  )
+  // Each member who imports a repository gets a project of their own. The list
+  // is newest first; take the oldest, so a later import does not change which
+  // project's exceptions apply.
+  const project = projects
+    .filter((p) => p.url.toLowerCase() === url.toLowerCase())
+    .at(-1)
   if (!project) {
     throw new Error(
       `No project for ${url} in this organization. Import the repository once in the CodeClarity web app: an Organization token cannot import it`
     )
   }
   return project.id
+}
+
+/**
+ * Throws for a branch the API cannot analyze, which it answers with a bare 500.
+ *
+ * @param branch The branch to analyze.
+ */
+export function assertBranchFits(branch: string): void {
+  const length = [...branch].length
+  if (length > MAX_BRANCH_LENGTH) {
+    throw new Error(
+      `CodeClarity cannot analyze branch ${branch}: its name has ${length} characters, and the API stores at most ${MAX_BRANCH_LENGTH}`
+    )
+  }
 }
 
 /**
@@ -231,37 +283,81 @@ export async function startAnalysis(
   return answer.id
 }
 
+/** How long waitForAnalysis waits, in milliseconds. */
+export interface Timing {
+  /** The longest wait for the analysis to end. */
+  timeout: number
+  /** The wait before the second check; it doubles up to maxInterval. */
+  interval: number
+  maxInterval: number
+  /** The wait after the analysis ended, before its results are read. */
+  settle: number
+}
+
+const DEFAULT_TIMING: Timing = {
+  timeout: 30 * 60_000,
+  interval: 5_000,
+  maxInterval: 30_000,
+  // The API applies exceptions from a sweep that runs every 10 seconds.
+  settle: 15_000
+}
+
+/** Checks in a row that may fail before the wait is given up. */
+const MAX_FAILED_CHECKS = 5
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms))
+
 /**
- * Waits until an analysis ends, and throws if it fails or takes too long.
+ * Waits until an analysis ends and its exceptions apply. Throws if the analysis
+ * fails or takes too long. An unreachable API or a server error is tried again.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
- * @param timing How long to wait in all, and between two checks.
+ * @param timing How long to wait.
  */
 export async function waitForAnalysis(
   connection: Connection,
   projectId: string,
   analysisId: string,
-  timing = { timeoutMs: 30 * 60_000, intervalMs: 5_000 }
+  timing: Timing = DEFAULT_TIMING
 ): Promise<void> {
-  const deadline = Date.now() + timing.timeoutMs
+  const deadline = Date.now() + timing.timeout
+  let interval = timing.interval
+  let status = 'requested'
+  let failedChecks = 0
   for (;;) {
-    const { data } = await call<{ data: { status: string } }>(
-      connection,
-      'read the analysis',
-      `/projects/${projectId}/analyses/${analysisId}`
-    )
-    if (ENDED_WELL.includes(data.status)) return
-    if (ENDED_BADLY.includes(data.status)) {
-      throw new Error(`Analysis ${analysisId} ${data.status}`)
+    try {
+      const { data } = await call<{
+        data: { status: string; failure_reason?: string | null }
+      }>(
+        connection,
+        'read the analysis',
+        `/projects/${projectId}/analyses/${analysisId}`
+      )
+      failedChecks = 0
+      status = data.status
+      if (ENDED_WELL.includes(status)) return await sleep(timing.settle)
+      if (ENDED_BADLY.includes(status)) {
+        const reason = data.failure_reason ? `: ${data.failure_reason}` : ''
+        throw new AnalysisFailed(
+          `Analysis ${analysisId} ended as ${status}${reason}`
+        )
+      }
+    } catch (error) {
+      if (error instanceof AnalysisFailed) throw error
+      if (error instanceof ApiError && error.status < 500) throw error
+      failedChecks++
+      if (failedChecks >= MAX_FAILED_CHECKS) throw error
     }
     if (Date.now() >= deadline) {
       throw new Error(
-        `Analysis ${analysisId} is still ${data.status} after ${timing.timeoutMs / 60_000} minutes`
+        `Analysis ${analysisId} is still ${status} after ${timing.timeout / 60_000} minutes`
       )
     }
-    await new Promise((resolve) => setTimeout(resolve, timing.intervalMs))
+    await sleep(interval)
+    interval = Math.min(2 * interval, timing.maxInterval)
   }
 }
 

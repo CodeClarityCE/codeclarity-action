@@ -6,6 +6,9 @@ export interface Answer {
   body: unknown
 }
 
+/** An answer that never comes: the connection fails. */
+export const UNREACHABLE: Answer = { status: 0, body: undefined }
+
 /** One request the code under test sent. */
 export interface Call {
   method: string
@@ -40,6 +43,12 @@ export function stubApi(routes: Record<string, Answer | Answer[]>): Call[] {
         ? found.shift()!
         : found[0]
       : found
+    if (answer === UNREACHABLE) {
+      throw new TypeError('fetch failed', {
+        cause: new Error('connect ECONNREFUSED')
+      })
+    }
+    if (typeof answer.body === 'string') return new Response(answer.body)
     return new Response(JSON.stringify(answer.body), {
       status: answer.status ?? 200
     })

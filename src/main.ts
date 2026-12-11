@@ -1,11 +1,13 @@
 import * as core from '@actions/core'
 import {
+  assertBranchFits,
   getAnalyzer,
   getProject,
   getResult,
   startAnalysis,
   waitForAnalysis,
-  type Connection
+  type Connection,
+  type Timing
 } from './codeclarity.js'
 
 /**
@@ -33,13 +35,23 @@ function readConnection(): Connection {
 /**
  * The main function for the action.
  *
+ * @param timing How long to wait for the analysis; the tests shorten it.
  * @returns Resolves when the action is complete.
  */
-export async function run(): Promise<void> {
+export async function run(timing?: Timing): Promise<void> {
   try {
     const connection = readConnection()
     const branch = core.getInput('branch')
     const projectName = core.getInput('projectName')
+    // Read before anything starts: a value that is not a boolean throws.
+    const failOn = {
+      critical: core.getBooleanInput('failOnCritical'),
+      high: core.getBooleanInput('failOnHigh'),
+      medium: core.getBooleanInput('failOnMedium'),
+      low: core.getBooleanInput('failOnLow'),
+      info: core.getBooleanInput('failOnInfo')
+    }
+    assertBranchFits(branch)
 
     const projectId = await getProject(
       connection,
@@ -57,37 +69,26 @@ export async function run(): Promise<void> {
       branch
     )
     core.info(
-      `Started analysis ${analysisId} of ${projectName} (${branch}) with ${analyzer.name}`
+      `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
     )
-    await waitForAnalysis(connection, projectId, analysisId)
+    await waitForAnalysis(connection, projectId, analysisId, timing)
     const result = await getResult(connection, projectId, analysisId)
 
     const severityLevels = [
       {
         key: 'critical',
         count: result.data.number_of_critical,
-        fail: core.getInput('failOnCritical') === 'true'
+        fail: failOn.critical
       },
-      {
-        key: 'high',
-        count: result.data.number_of_high,
-        fail: core.getInput('failOnHigh') === 'true'
-      },
+      { key: 'high', count: result.data.number_of_high, fail: failOn.high },
       {
         key: 'medium',
         count: result.data.number_of_medium,
-        fail: core.getInput('failOnMedium') === 'true'
+        fail: failOn.medium
       },
-      {
-        key: 'low',
-        count: result.data.number_of_low,
-        fail: core.getInput('failOnLow') === 'true'
-      },
-      {
-        key: 'none',
-        count: result.data.number_of_none,
-        fail: core.getInput('failOnNone') === 'true'
-      }
+      { key: 'low', count: result.data.number_of_low, fail: failOn.low },
+      // Vulnerabilities of severity none, and those without a score.
+      { key: 'info', count: result.data.number_of_none, fail: failOn.info }
     ]
 
     for (const level of severityLevels) {
@@ -106,6 +107,6 @@ export async function run(): Promise<void> {
     core.setOutput('vulnerabilities', result)
   } catch (error) {
     // Fail the workflow run if an error occurs
-    if (error instanceof Error) core.setFailed(error.message)
+    core.setFailed(error instanceof Error ? error.message : String(error))
   }
 }
