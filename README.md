@@ -46,7 +46,7 @@ external (CodeQL), with more coming soon.
 
 The action analyzes a branch of a project on your CodeClarity instance, waits
 for the analysis to end, and fails the job if it finds vulnerabilities of the
-severities you choose.
+severities you choose or known malicious packages.
 
 ## Usage
 
@@ -77,6 +77,11 @@ severities you choose.
 Every `failOn` input is `true` unless you set it. `failOnInfo` covers
 vulnerabilities of severity none and those without a score.
 
+`failOnMalicious` covers packages known to be malicious, which the severities do
+not count. The log names each one, also when the input is `false`. The analyzer
+needs the vulnerability finder: without its results, or if they cannot be read,
+the job fails whatever the inputs say.
+
 | Variable            | Value                                                             |
 | ------------------- | ----------------------------------------------------------------- |
 | `CODECLARITY_URL`   | The instance's API, such as `https://codeclarity.example.com/api` |
@@ -85,6 +90,16 @@ vulnerabilities of severity none and those without a score.
 
 These are the variables the `codeclarity` CLI reads. For an instance with a
 private CA, point `NODE_EXTRA_CA_CERTS` at the CA certificate.
+
+### Outputs
+
+| Output              | Value                                                                                                                              |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `vulnerabilities`   | The vulnerability counts, as JSON                                                                                                  |
+| `maliciousPackages` | A JSON list with the `AdvisoryId`, `AffectedDependency`, `AffectedVersion` and `DirectDependency` of each advisory; `[]` when none |
+
+Package names come from outside your repository. Pass the outputs to a script
+through `env`, not with `${{ }}` inside `run`.
 
 ### Limits
 
@@ -102,6 +117,8 @@ private CA, point `NODE_EXTRA_CA_CERTS` at the CA certificate.
   longer imports it.
 - `failOnInfo` now works, and is `true` unless you set it. It had no effect
   before, so a passing job can start to fail.
+- `failOnMalicious` is new, and is `true` unless you set it. A job that passed
+  with a known malicious package now fails.
 - The `failOn` inputs accept only `true` or `false`. Any other value is an
   error; it used to mean `false`.
 

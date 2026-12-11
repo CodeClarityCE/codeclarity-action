@@ -40,6 +40,14 @@ export interface VulnerabilityResponse {
   status_code: number
 }
 
+/** A package version known to be malicious, under the API's field names. */
+export interface MaliciousPackage {
+  AdvisoryId: string
+  AffectedDependency: string
+  AffectedVersion: string
+  DirectDependency: boolean
+}
+
 /** The longest branch name the API stores. */
 const MAX_BRANCH_LENGTH = 25
 
@@ -383,4 +391,35 @@ export async function getResult(
     throw new Error('Could not read the results: unexpected answer')
   }
   return result
+}
+
+/**
+ * Reads the known malicious packages an ended analysis found. The API counts
+ * them apart from the vulnerabilities, and answers them all at once.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns One entry per advisory, without its long description.
+ */
+export async function getMaliciousPackages(
+  connection: Connection,
+  projectId: string,
+  analysisId: string
+): Promise<MaliciousPackage[]> {
+  const action = 'read the malicious packages'
+  const { data } = await call<{ data?: MaliciousPackage[] }>(
+    connection,
+    action,
+    `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?workspace=.`
+  )
+  if (!Array.isArray(data)) {
+    throw new Error(`Could not ${action}: unexpected answer`)
+  }
+  return data.map((advisory) => ({
+    AdvisoryId: advisory.AdvisoryId,
+    AffectedDependency: advisory.AffectedDependency,
+    AffectedVersion: advisory.AffectedVersion,
+    DirectDependency: advisory.DirectDependency
+  }))
 }

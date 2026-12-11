@@ -56,10 +56,19 @@ inputs:
     required: false
     default: 'true'
 
+  failOnMalicious:
+    description: Fail the action if known malicious packages are found
+    required: false
+    default: 'true'
+
 # Define your outputs here.
 outputs:
   vulnerabilities:
     description: The vulnerabilities found in your project
+
+  maliciousPackages:
+    description:
+      The known malicious packages found in your project, as a JSON list
 
 runs:
   using: node24

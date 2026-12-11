@@ -29196,6 +29196,28 @@ async function getResult(connection, projectId, analysisId) {
     }
     return result;
 }
+/**
+ * Reads the known malicious packages an ended analysis found. The API counts
+ * them apart from the vulnerabilities, and answers them all at once.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns One entry per advisory, without its long description.
+ */
+async function getMaliciousPackages(connection, projectId, analysisId) {
+    const action = 'read the malicious packages';
+    const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?workspace=.`);
+    if (!Array.isArray(data)) {
+        throw new Error(`Could not ${action}: unexpected answer`);
+    }
+    return data.map((advisory) => ({
+        AdvisoryId: advisory.AdvisoryId,
+        AffectedDependency: advisory.AffectedDependency,
+        AffectedVersion: advisory.AffectedVersion,
+        DirectDependency: advisory.DirectDependency
+    }));
+}
 
 /**
  * Reads the instance, organization and token from the environment, under the
@@ -29219,6 +29241,16 @@ function readConnection() {
     return { url, organizationId, token };
 }
 /**
+ * Makes outside text safe to log: the runner acts on lines that start with ::
+ * and on ##[ anywhere in a line.
+ *
+ * @param text The text, such as a package name.
+ * @returns The text with every unexpected character replaced by a question mark.
+ */
+function printable(text) {
+    return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?');
+}
+/**
  * The main function for the action.
  *
  * @param timing How long to wait for the analysis; the tests shorten it.
@@ -29235,7 +29267,8 @@ async function run(timing) {
             high: getBooleanInput('failOnHigh'),
             medium: getBooleanInput('failOnMedium'),
             low: getBooleanInput('failOnLow'),
-            info: getBooleanInput('failOnInfo')
+            info: getBooleanInput('failOnInfo'),
+            malicious: getBooleanInput('failOnMalicious')
         };
         assertBranchFits(branch);
         const projectId = await getProject(connection, getInput('serverUrl'), projectName);
@@ -29274,6 +29307,25 @@ async function run(timing) {
         }
         // Set outputs for other workflow steps to use
         setOutput('vulnerabilities', result);
+        const advisories = await getMaliciousPackages(connection, projectId, analysisId);
+        setOutput('maliciousPackages', advisories);
+        // A package version can have several advisories; it counts once.
+        const packages = new Set();
+        for (const advisory of advisories) {
+            const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`;
+            packages.add(name);
+            info(`Known malicious package: ${printable(name)} (${printable(advisory.AdvisoryId)})`);
+        }
+        if (packages.size > 0) {
+            const noun = packages.size === 1 ? 'package' : 'packages';
+            const message = `CodeClarity found ${packages.size} known malicious ${noun}`;
+            if (failOn.malicious) {
+                setFailed(message);
+            }
+            else {
+                warning(message);
+            }
+        }
     }
     catch (error) {
         // Fail the workflow run if an error occurs

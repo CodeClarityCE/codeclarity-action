@@ -76,6 +76,7 @@ jobs:
           failOnMedium: false
           failOnLow: false
           failOnInfo: false
+          failOnMalicious: false
 
       - name: Print Output
         id: output

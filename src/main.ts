@@ -2,6 +2,7 @@ import * as core from '@actions/core'
 import {
   assertBranchFits,
   getAnalyzer,
+  getMaliciousPackages,
   getProject,
   getResult,
   startAnalysis,
@@ -33,6 +34,17 @@ function readConnection(): Connection {
 }
 
 /**
+ * Makes outside text safe to log: the runner acts on lines that start with ::
+ * and on ##[ anywhere in a line.
+ *
+ * @param text The text, such as a package name.
+ * @returns The text with every unexpected character replaced by a question mark.
+ */
+function printable(text: string): string {
+  return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?')
+}
+
+/**
  * The main function for the action.
  *
  * @param timing How long to wait for the analysis; the tests shorten it.
@@ -49,7 +61,8 @@ export async function run(timing?: Timing): Promise<void> {
       high: core.getBooleanInput('failOnHigh'),
       medium: core.getBooleanInput('failOnMedium'),
       low: core.getBooleanInput('failOnLow'),
-      info: core.getBooleanInput('failOnInfo')
+      info: core.getBooleanInput('failOnInfo'),
+      malicious: core.getBooleanInput('failOnMalicious')
     }
     assertBranchFits(branch)
 
@@ -105,6 +118,31 @@ export async function run(timing?: Timing): Promise<void> {
 
     // Set outputs for other workflow steps to use
     core.setOutput('vulnerabilities', result)
+
+    const advisories = await getMaliciousPackages(
+      connection,
+      projectId,
+      analysisId
+    )
+    core.setOutput('maliciousPackages', advisories)
+    // A package version can have several advisories; it counts once.
+    const packages = new Set<string>()
+    for (const advisory of advisories) {
+      const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`
+      packages.add(name)
+      core.info(
+        `Known malicious package: ${printable(name)} (${printable(advisory.AdvisoryId)})`
+      )
+    }
+    if (packages.size > 0) {
+      const noun = packages.size === 1 ? 'package' : 'packages'
+      const message = `CodeClarity found ${packages.size} known malicious ${noun}`
+      if (failOn.malicious) {
+        core.setFailed(message)
+      } else {
+        core.warning(message)
+      }
+    }
   } catch (error) {
     // Fail the workflow run if an error occurs
     core.setFailed(error instanceof Error ? error.message : String(error))
