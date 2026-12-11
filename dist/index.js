@@ -29167,29 +29167,49 @@ async function readAnalysis(connection, projectId, analysisId, signal) {
     return data;
 }
 /**
+ * Tells whether the API refused a call in a way that trying again does not fix.
+ *
+ * @param error What the call threw.
+ * @returns True for a client error other than a timeout or a rate limit.
+ */
+function refused(error) {
+    return (error instanceof ApiError &&
+        error.status < 500 &&
+        ![408, 429].includes(error.status));
+}
+/**
  * Waits until exceptions apply to a succeeded analysis. A failed check is tried
- * again until the time is up.
+ * again until the time is up, unless the API refused it.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
- * @returns False if the time was up first.
+ * @returns Why exceptions may not apply yet, or undefined once they do.
  */
 async function waitForExceptions(connection, projectId, analysisId, timing) {
     const signal = AbortSignal.timeout(timing.exceptionsTimeout);
-    while (!signal.aborted) {
+    // The error of the last check, undefined when it was answered.
+    let failure;
+    while (!signal.aborted && !refused(failure)) {
         await sleep(timing.exceptionsInterval);
         try {
             const analysis = await readAnalysis(connection, projectId, analysisId, signal);
             if (analysis.exceptions_applied)
-                return true;
+                return undefined;
+            failure = undefined;
         }
-        catch {
-            // Reading the results reports an error that lasts.
+        catch (error) {
+            // A check cut off by the limit says less than the failure before it.
+            if (!failure || !signal.aborted)
+                failure = error;
         }
     }
-    return false;
+    if (failure) {
+        const reason = failure instanceof Error ? failure.message : String(failure);
+        return `Could not read whether exceptions apply to analysis ${analysisId}: ${reason}`;
+    }
+    return `Exceptions do not apply to analysis ${analysisId} yet`;
 }
 /**
  * Waits until an analysis ends and its exceptions apply. Throws if the analysis
@@ -29199,7 +29219,7 @@ async function waitForExceptions(connection, projectId, analysisId, timing) {
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
- * @returns False if exceptions did not apply in time.
+ * @returns Why exceptions may not apply yet, or undefined once they do.
  */
 async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAULT_TIMING) {
     const deadline = Date.now() + timing.timeout;
@@ -29238,9 +29258,11 @@ async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAU
     }
     if (typeof applied !== 'boolean') {
         await sleep(timing.settle);
-        return true;
+        return undefined;
     }
-    return applied || waitForExceptions(connection, projectId, analysisId, timing);
+    if (applied)
+        return undefined;
+    return waitForExceptions(connection, projectId, analysisId, timing);
 }
 /**
  * Reads how many vulnerabilities of each severity an ended analysis found.
@@ -29452,9 +29474,9 @@ async function run(timing) {
         const analyzer = await getAnalyzer(connection, getInput('analyzerName'));
         const analysisId = await startAnalysis(connection, projectId, analyzer, branch);
         info(`Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`);
-        const exceptionsApply = await waitForAnalysis(connection, projectId, analysisId, timing);
-        if (!exceptionsApply) {
-            warning(`Exceptions do not apply to analysis ${analysisId} yet, so excepted vulnerabilities may still be counted`);
+        const notApplied = await waitForAnalysis(connection, projectId, analysisId, timing);
+        if (notApplied) {
+            warning(`${notApplied}. Excepted vulnerabilities may still be counted`);
         }
         // The run fails if either read does, but still reports the other one.
         for (const report of [reportVulnerabilities, reportMaliciousPackages]) {

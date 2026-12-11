@@ -170,13 +170,37 @@ describe('main.ts', () => {
     expect(core.setFailed).not.toHaveBeenCalled()
     expect(core.warning.mock.calls).toEqual([
       [
-        'Exceptions do not apply to analysis an yet, so excepted vulnerabilities may still be counted'
+        'Exceptions do not apply to analysis an yet. Excepted vulnerabilities may still be counted'
       ],
       ['CodeClarity found 1 high vulnerability']
     ])
     expect(core.setOutput).toHaveBeenCalledWith(
       'vulnerabilities',
       expect.anything()
+    )
+  })
+
+  it('fails with the real error when the token is refused during the wait', async () => {
+    const refused = { status: 401, body: {} }
+    const calls = stubRun(none, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: [
+        { body: { data: { status: 'completed', exceptions_applied: false } } },
+        refused
+      ],
+      [`${results}/vulnerabilities/stats`]: refused,
+      [`${results}/sbom/workspaces`]: refused
+    })
+
+    await run(timing)
+
+    expect(
+      calls.filter((call) => call.path.endsWith('/analyses/an'))
+    ).toHaveLength(2)
+    expect(core.warning.mock.calls).toEqual([
+      [expect.stringContaining('HTTP 401')]
+    ])
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining('Could not read the results: HTTP 401')
     )
   })
 

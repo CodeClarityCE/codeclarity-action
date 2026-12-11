@@ -370,23 +370,39 @@ async function readAnalysis(
 }
 
 /**
+ * Tells whether the API refused a call in a way that trying again does not fix.
+ *
+ * @param error What the call threw.
+ * @returns True for a client error other than a timeout or a rate limit.
+ */
+function refused(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status < 500 &&
+    ![408, 429].includes(error.status)
+  )
+}
+
+/**
  * Waits until exceptions apply to a succeeded analysis. A failed check is tried
- * again until the time is up.
+ * again until the time is up, unless the API refused it.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
- * @returns False if the time was up first.
+ * @returns Why exceptions may not apply yet, or undefined once they do.
  */
 async function waitForExceptions(
   connection: Connection,
   projectId: string,
   analysisId: string,
   timing: Timing
-): Promise<boolean> {
+): Promise<string | undefined> {
   const signal = AbortSignal.timeout(timing.exceptionsTimeout)
-  while (!signal.aborted) {
+  // The error of the last check, undefined when it was answered.
+  let failure: unknown
+  while (!signal.aborted && !refused(failure)) {
     await sleep(timing.exceptionsInterval)
     try {
       const analysis = await readAnalysis(
@@ -395,12 +411,18 @@ async function waitForExceptions(
         analysisId,
         signal
       )
-      if (analysis.exceptions_applied) return true
-    } catch {
-      // Reading the results reports an error that lasts.
+      if (analysis.exceptions_applied) return undefined
+      failure = undefined
+    } catch (error) {
+      // A check cut off by the limit says less than the failure before it.
+      if (!failure || !signal.aborted) failure = error
     }
   }
-  return false
+  if (failure) {
+    const reason = failure instanceof Error ? failure.message : String(failure)
+    return `Could not read whether exceptions apply to analysis ${analysisId}: ${reason}`
+  }
+  return `Exceptions do not apply to analysis ${analysisId} yet`
 }
 
 /**
@@ -411,14 +433,14 @@ async function waitForExceptions(
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
- * @returns False if exceptions did not apply in time.
+ * @returns Why exceptions may not apply yet, or undefined once they do.
  */
 export async function waitForAnalysis(
   connection: Connection,
   projectId: string,
   analysisId: string,
   timing: Timing = DEFAULT_TIMING
-): Promise<boolean> {
+): Promise<string | undefined> {
   const deadline = Date.now() + timing.timeout
   let interval = timing.interval
   let status = 'requested'
@@ -455,9 +477,10 @@ export async function waitForAnalysis(
   }
   if (typeof applied !== 'boolean') {
     await sleep(timing.settle)
-    return true
+    return undefined
   }
-  return applied || waitForExceptions(connection, projectId, analysisId, timing)
+  if (applied) return undefined
+  return waitForExceptions(connection, projectId, analysisId, timing)
 }
 
 /**
