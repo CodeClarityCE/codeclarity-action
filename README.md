@@ -101,6 +101,10 @@ private CA, point `NODE_EXTRA_CA_CERTS` at the CA certificate.
 | `vulnerabilities`   | The vulnerability counts, as JSON                                                                                                  |
 | `maliciousPackages` | A JSON list with the `AdvisoryId`, `AffectedDependency`, `AffectedVersion` and `DirectDependency` of each advisory; `[]` when none |
 
+If a workspace cannot be read, the job fails and the log says so.
+`maliciousPackages` then lists only what the other workspaces gave, and is not
+set if that is nothing.
+
 Package names come from outside your repository. Pass the outputs to a script
 through `env`, not with `${{ }}` inside `run`.
 

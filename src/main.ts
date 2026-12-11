@@ -5,6 +5,7 @@ import {
   getMaliciousPackages,
   getProject,
   getResult,
+  printable,
   startAnalysis,
   waitForAnalysis,
   type Connection,
@@ -31,17 +32,6 @@ function readConnection(): Connection {
   const [url, organizationId, token] = names.map((name) => process.env[name]!)
   core.setSecret(token)
   return { url, organizationId, token }
-}
-
-/**
- * Makes outside text safe to log: the runner acts on lines that start with ::
- * and on ##[ anywhere in a line.
- *
- * @param text The text, such as a package name.
- * @returns The text with every unexpected character replaced by a question mark.
- */
-function printable(text: string): string {
-  return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?')
 }
 
 /** Which findings fail the run. */
@@ -122,12 +112,15 @@ async function reportMaliciousPackages(
   analysisId: string,
   failOn: FailOn
 ): Promise<void> {
-  const advisories = await getMaliciousPackages(
+  const { advisories, errors } = await getMaliciousPackages(
     connection,
     projectId,
     analysisId
   )
-  core.setOutput('maliciousPackages', advisories)
+  // An empty output means none, so it needs every workspace.
+  if (advisories.length > 0 || errors.length === 0) {
+    core.setOutput('maliciousPackages', advisories)
+  }
   // A package version can have several advisories; it counts once.
   const packages = new Set<string>()
   for (const advisory of advisories) {
@@ -145,6 +138,13 @@ async function reportMaliciousPackages(
     } else {
       core.warning(message)
     }
+  }
+  if (errors.length > 0) {
+    const noun = errors.length === 1 ? 'workspace' : 'workspaces'
+    core.warning(
+      `The list of malicious packages is incomplete: ${errors.length} ${noun} could not be read`
+    )
+    errors.forEach(fail)
   }
 }
 

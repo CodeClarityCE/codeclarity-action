@@ -297,7 +297,41 @@ describe('main.ts', () => {
     ])
   })
 
-  it('fails when one workspace cannot be read', async () => {
+  it('reports what it found when some workspaces cannot be read', async () => {
+    stubWorkspaces({
+      'packages/a': { body: { data: [advisory('evil')] } },
+      '../b\n::error::x': { status: 500, body: {} },
+      'packages/c': { body: { data: null } },
+      'packages/d': { body: { data: [advisory('late')] } }
+    })
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      [
+        'Could not read the malicious packages of workspace ../b?::error::x: HTTP 500'
+      ],
+      [
+        'Could not read the malicious packages of workspace packages/c: unexpected answer'
+      ]
+    ])
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 2 known malicious packages'],
+      [
+        'The list of malicious packages is incomplete: 2 workspaces could not be read'
+      ]
+    ])
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: late@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.setOutput).toHaveBeenCalledWith('maliciousPackages', [
+      expect.objectContaining({ AffectedDependency: 'evil' }),
+      expect.objectContaining({ AffectedDependency: 'late' })
+    ])
+  })
+
+  it('sets no empty output when a workspace cannot be read', async () => {
     stubWorkspaces({
       '.': { body: { data: [] } },
       'packages/a': { status: 500, body: {} }
@@ -306,9 +340,16 @@ describe('main.ts', () => {
 
     await run(timing)
 
-    expect(core.setFailed.mock.calls).toEqual([
-      [expect.stringContaining('Could not read the malicious packages')]
+    expect(core.setFailed).toHaveBeenCalledTimes(1)
+    expect(core.warning.mock.calls).toEqual([
+      [
+        'The list of malicious packages is incomplete: 1 workspace could not be read'
+      ]
     ])
+    expect(core.setOutput).not.toHaveBeenCalledWith(
+      'maliciousPackages',
+      expect.anything()
+    )
   })
 
   it.each([

@@ -68,6 +68,17 @@ const ENDED_WELL = ['completed', 'finished', 'success']
 const ENDED_BADLY = ['failed', 'failure', 'cancelled']
 
 /**
+ * Makes outside text safe to log: the runner acts on lines that start with ::
+ * and on ##[ anywhere in a line.
+ *
+ * @param text The text, such as a package name.
+ * @returns The text with every unexpected character replaced by a question mark.
+ */
+export function printable(text: string): string {
+  return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?')
+}
+
+/**
  * Calls a route of the organization and returns its JSON answer.
  *
  * @param connection The instance, organization and token.
@@ -428,40 +439,47 @@ async function getWorkspaces(
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @returns One entry per advisory and package version, without the advisory's
- *   long description; direct if it is direct in any workspace.
+ *   long description, direct if it is direct in any workspace; and one error per
+ *   workspace that could not be read.
  */
 export async function getMaliciousPackages(
   connection: Connection,
   projectId: string,
   analysisId: string
-): Promise<MaliciousPackage[]> {
-  const action = 'read the malicious packages'
+): Promise<{ advisories: MaliciousPackage[]; errors: unknown[] }> {
+  const errors: unknown[] = []
   const found = new Map<string, MaliciousPackage>()
   const workspaces = await getWorkspaces(connection, projectId, analysisId)
   for (const workspace of workspaces) {
-    const { data } = await call<{ data?: MaliciousPackage[] }>(
-      connection,
-      action,
-      `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`
-    )
-    if (!Array.isArray(data)) {
-      throw new Error(`Could not ${action}: unexpected answer`)
-    }
-    for (const advisory of data) {
-      const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory
-      const key = JSON.stringify([
-        AdvisoryId,
-        AffectedDependency,
-        AffectedVersion
-      ])
-      found.set(key, {
-        AdvisoryId,
-        AffectedDependency,
-        AffectedVersion,
-        DirectDependency:
-          advisory.DirectDependency || found.get(key)?.DirectDependency === true
-      })
+    const action = `read the malicious packages of workspace ${printable(workspace)}`
+    try {
+      const { data } = await call<{ data?: MaliciousPackage[] }>(
+        connection,
+        action,
+        `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`
+      )
+      if (!Array.isArray(data)) {
+        throw new Error(`Could not ${action}: unexpected answer`)
+      }
+      for (const advisory of data) {
+        const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory
+        const key = JSON.stringify([
+          AdvisoryId,
+          AffectedDependency,
+          AffectedVersion
+        ])
+        found.set(key, {
+          AdvisoryId,
+          AffectedDependency,
+          AffectedVersion,
+          DirectDependency:
+            advisory.DirectDependency ||
+            found.get(key)?.DirectDependency === true
+        })
+      }
+    } catch (error) {
+      errors.push(error)
     }
   }
-  return [...found.values()]
+  return { advisories: [...found.values()], errors }
 }

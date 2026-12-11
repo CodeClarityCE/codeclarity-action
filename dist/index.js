@@ -28952,6 +28952,16 @@ class AnalysisFailed extends Error {
 const ENDED_WELL = ['completed', 'finished', 'success'];
 const ENDED_BADLY = ['failed', 'failure', 'cancelled'];
 /**
+ * Makes outside text safe to log: the runner acts on lines that start with ::
+ * and on ##[ anywhere in a line.
+ *
+ * @param text The text, such as a package name.
+ * @returns The text with every unexpected character replaced by a question mark.
+ */
+function printable(text) {
+    return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?');
+}
+/**
  * Calls a route of the organization and returns its JSON answer.
  *
  * @param connection The instance, organization and token.
@@ -29222,33 +29232,41 @@ async function getWorkspaces(connection, projectId, analysisId) {
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @returns One entry per advisory and package version, without the advisory's
- *   long description; direct if it is direct in any workspace.
+ *   long description, direct if it is direct in any workspace; and one error per
+ *   workspace that could not be read.
  */
 async function getMaliciousPackages(connection, projectId, analysisId) {
-    const action = 'read the malicious packages';
+    const errors = [];
     const found = new Map();
     const workspaces = await getWorkspaces(connection, projectId, analysisId);
     for (const workspace of workspaces) {
-        const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`);
-        if (!Array.isArray(data)) {
-            throw new Error(`Could not ${action}: unexpected answer`);
+        const action = `read the malicious packages of workspace ${printable(workspace)}`;
+        try {
+            const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`);
+            if (!Array.isArray(data)) {
+                throw new Error(`Could not ${action}: unexpected answer`);
+            }
+            for (const advisory of data) {
+                const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory;
+                const key = JSON.stringify([
+                    AdvisoryId,
+                    AffectedDependency,
+                    AffectedVersion
+                ]);
+                found.set(key, {
+                    AdvisoryId,
+                    AffectedDependency,
+                    AffectedVersion,
+                    DirectDependency: advisory.DirectDependency ||
+                        found.get(key)?.DirectDependency === true
+                });
+            }
         }
-        for (const advisory of data) {
-            const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory;
-            const key = JSON.stringify([
-                AdvisoryId,
-                AffectedDependency,
-                AffectedVersion
-            ]);
-            found.set(key, {
-                AdvisoryId,
-                AffectedDependency,
-                AffectedVersion,
-                DirectDependency: advisory.DirectDependency || found.get(key)?.DirectDependency === true
-            });
+        catch (error) {
+            errors.push(error);
         }
     }
-    return [...found.values()];
+    return { advisories: [...found.values()], errors };
 }
 
 /**
@@ -29271,16 +29289,6 @@ function readConnection() {
     const [url, organizationId, token] = names.map((name) => process.env[name]);
     setSecret(token);
     return { url, organizationId, token };
-}
-/**
- * Makes outside text safe to log: the runner acts on lines that start with ::
- * and on ##[ anywhere in a line.
- *
- * @param text The text, such as a package name.
- * @returns The text with every unexpected character replaced by a question mark.
- */
-function printable(text) {
-    return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?');
 }
 /**
  * Fails the run with an error's message.
@@ -29340,8 +29348,11 @@ async function reportVulnerabilities(connection, projectId, analysisId, failOn) 
  * @param failOn Which findings fail the run; the others only warn.
  */
 async function reportMaliciousPackages(connection, projectId, analysisId, failOn) {
-    const advisories = await getMaliciousPackages(connection, projectId, analysisId);
-    setOutput('maliciousPackages', advisories);
+    const { advisories, errors } = await getMaliciousPackages(connection, projectId, analysisId);
+    // An empty output means none, so it needs every workspace.
+    if (advisories.length > 0 || errors.length === 0) {
+        setOutput('maliciousPackages', advisories);
+    }
     // A package version can have several advisories; it counts once.
     const packages = new Set();
     for (const advisory of advisories) {
@@ -29358,6 +29369,11 @@ async function reportMaliciousPackages(connection, projectId, analysisId, failOn
         else {
             warning(message);
         }
+    }
+    if (errors.length > 0) {
+        const noun = errors.length === 1 ? 'workspace' : 'workspaces';
+        warning(`The list of malicious packages is incomplete: ${errors.length} ${noun} could not be read`);
+        errors.forEach(fail);
     }
 }
 /**
