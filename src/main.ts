@@ -188,7 +188,17 @@ export async function run(timing?: Timing): Promise<void> {
     core.info(
       `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
     )
-    await waitForAnalysis(connection, projectId, analysisId, timing)
+    const notApplied = await waitForAnalysis(
+      connection,
+      projectId,
+      analysisId,
+      timing
+    )
+    if (notApplied) {
+      core.warning(
+        `${notApplied}. Excepted vulnerabilities may still be counted`
+      )
+    }
 
     // The run fails if either read does, but still reports the other one.
     for (const report of [reportVulnerabilities, reportMaliciousPackages]) {

@@ -11,7 +11,14 @@ jest.unstable_mockModule('@actions/core', () => core)
 const { run } = await import('../src/main.js')
 
 const org = '/api/org/org-1'
-const timing = { timeout: 1000, interval: 1, maxInterval: 1, settle: 0 }
+const timing = {
+  timeout: 1000,
+  interval: 1,
+  maxInterval: 1,
+  exceptionsTimeout: 20,
+  exceptionsInterval: 1,
+  settle: 0
+}
 const none = { critical: 0, high: 0, medium: 0, low: 0, none: 0 }
 
 let inputs: Record<string, string>
@@ -149,6 +156,52 @@ describe('main.ts', () => {
       `${results}/sbom/workspaces`,
       `GET ${org}/projects/p/analysis/an/vulnerabilities/malicious-packages?workspace=.`
     ])
+  })
+
+  it('warns and still reads the results when exceptions do not apply in time', async () => {
+    stubRun({ ...none, high: 1 }, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: {
+        body: { data: { status: 'completed', exceptions_applied: false } }
+      }
+    })
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      [
+        'Exceptions do not apply to analysis an yet. Excepted vulnerabilities may still be counted'
+      ],
+      ['CodeClarity found 1 high vulnerability']
+    ])
+    expect(core.setOutput).toHaveBeenCalledWith(
+      'vulnerabilities',
+      expect.anything()
+    )
+  })
+
+  it('fails with the real error when the token is refused during the wait', async () => {
+    const refused = { status: 401, body: {} }
+    const calls = stubRun(none, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: [
+        { body: { data: { status: 'completed', exceptions_applied: false } } },
+        refused
+      ],
+      [`${results}/vulnerabilities/stats`]: refused,
+      [`${results}/sbom/workspaces`]: refused
+    })
+
+    await run(timing)
+
+    expect(
+      calls.filter((call) => call.path.endsWith('/analyses/an'))
+    ).toHaveLength(2)
+    expect(core.warning.mock.calls).toEqual([
+      [expect.stringContaining('HTTP 401')]
+    ])
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining('Could not read the results: HTTP 401')
+    )
   })
 
   it('sets the vulnerabilities output and masks the token', async () => {

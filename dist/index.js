@@ -28968,9 +28968,10 @@ function printable(text) {
  * @param action What the call does, for the error message.
  * @param path The route under /org/<id>.
  * @param body The JSON body; a call with one is a POST.
+ * @param signal Ends the call early.
  * @returns The decoded answer.
  */
-async function call(connection, action, path, body) {
+async function call(connection, action, path, body, signal) {
     const org = encodeURIComponent(connection.organizationId);
     const url = `${connection.url.replace(/\/+$/, '')}/org/${org}${path}`;
     let response;
@@ -28982,7 +28983,8 @@ async function call(connection, action, path, body) {
                 Authorization: `Bearer ${connection.token}`,
                 ...(body === undefined ? {} : { 'Content-Type': 'application/json' })
             },
-            ...(body === undefined ? {} : { body: JSON.stringify(body) })
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+            ...(signal ? { signal } : {})
         });
     }
     catch (error) {
@@ -29144,11 +29146,71 @@ const DEFAULT_TIMING = {
     interval: 5_000,
     maxInterval: 30_000,
     // The API applies exceptions from a sweep that runs every 10 seconds.
+    exceptionsTimeout: 60_000,
+    exceptionsInterval: 5_000,
     settle: 15_000
 };
 /** Checks in a row that may fail before the wait is given up. */
 const MAX_FAILED_CHECKS = 5;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/**
+ * Reads an analysis.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param signal Ends the call early.
+ * @returns The analysis.
+ */
+async function readAnalysis(connection, projectId, analysisId, signal) {
+    const { data } = await call(connection, 'read the analysis', `/projects/${projectId}/analyses/${analysisId}`, undefined, signal);
+    return data;
+}
+/**
+ * Tells whether the API refused a call in a way that trying again does not fix.
+ *
+ * @param error What the call threw.
+ * @returns True for a client error other than a timeout or a rate limit.
+ */
+function refused(error) {
+    return (error instanceof ApiError &&
+        error.status < 500 &&
+        ![408, 429].includes(error.status));
+}
+/**
+ * Waits until exceptions apply to a succeeded analysis. A failed check is tried
+ * again until the time is up, unless the API refused it.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param timing How long to wait.
+ * @returns Why exceptions may not apply yet, or undefined once they do.
+ */
+async function waitForExceptions(connection, projectId, analysisId, timing) {
+    const signal = AbortSignal.timeout(timing.exceptionsTimeout);
+    // The error of the last check, undefined when it was answered.
+    let failure;
+    while (!signal.aborted && !refused(failure)) {
+        await sleep(timing.exceptionsInterval);
+        try {
+            const analysis = await readAnalysis(connection, projectId, analysisId, signal);
+            if (analysis.exceptions_applied)
+                return undefined;
+            failure = undefined;
+        }
+        catch (error) {
+            // A check cut off by the limit says less than the failure before it.
+            if (!failure || !signal.aborted)
+                failure = error;
+        }
+    }
+    if (failure) {
+        const reason = failure instanceof Error ? failure.message : String(failure);
+        return `Could not read whether exceptions apply to analysis ${analysisId}: ${reason}`;
+    }
+    return `Exceptions do not apply to analysis ${analysisId} yet`;
+}
 /**
  * Waits until an analysis ends and its exceptions apply. Throws if the analysis
  * fails or takes too long. An unreachable API or a server error is tried again.
@@ -29157,19 +29219,23 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param timing How long to wait.
+ * @returns Why exceptions may not apply yet, or undefined once they do.
  */
 async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAULT_TIMING) {
     const deadline = Date.now() + timing.timeout;
     let interval = timing.interval;
     let status = 'requested';
     let failedChecks = 0;
+    let applied;
     for (;;) {
         try {
-            const { data } = await call(connection, 'read the analysis', `/projects/${projectId}/analyses/${analysisId}`);
+            const data = await readAnalysis(connection, projectId, analysisId);
             failedChecks = 0;
             status = data.status;
-            if (ENDED_WELL.includes(status))
-                return await sleep(timing.settle);
+            if (ENDED_WELL.includes(status)) {
+                applied = data.exceptions_applied;
+                break;
+            }
             if (ENDED_BADLY.includes(status)) {
                 const reason = data.failure_reason ? `: ${data.failure_reason}` : '';
                 throw new AnalysisFailed(`Analysis ${analysisId} ended as ${status}${reason}`);
@@ -29190,6 +29256,13 @@ async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAU
         await sleep(interval);
         interval = Math.min(2 * interval, timing.maxInterval);
     }
+    if (typeof applied !== 'boolean') {
+        await sleep(timing.settle);
+        return undefined;
+    }
+    if (applied)
+        return undefined;
+    return waitForExceptions(connection, projectId, analysisId, timing);
 }
 /**
  * Reads how many vulnerabilities of each severity an ended analysis found.
@@ -29401,7 +29474,10 @@ async function run(timing) {
         const analyzer = await getAnalyzer(connection, getInput('analyzerName'));
         const analysisId = await startAnalysis(connection, projectId, analyzer, branch);
         info(`Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`);
-        await waitForAnalysis(connection, projectId, analysisId, timing);
+        const notApplied = await waitForAnalysis(connection, projectId, analysisId, timing);
+        if (notApplied) {
+            warning(`${notApplied}. Excepted vulnerabilities may still be counted`);
+        }
         // The run fails if either read does, but still reports the other one.
         for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
             try {
