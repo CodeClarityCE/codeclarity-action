@@ -78,9 +78,12 @@ Every `failOn` input is `true` unless you set it. `failOnInfo` covers
 vulnerabilities of severity none and those without a score.
 
 `failOnMalicious` covers packages known to be malicious, which the severities do
-not count. The log names each one, also when the input is `false`. The analyzer
-needs the vulnerability finder: without its results, or if they cannot be read,
-the job fails whatever the inputs say.
+not count. The log names each one, also when the input is `false`. Exceptions do
+not apply to malicious packages: `failOnMalicious: false` is the only way to
+accept one, and it accepts all of them.
+
+The analyzer needs the vulnerability finder: without its results, or if they
+cannot be read, the job fails whatever the inputs say.
 
 | Variable            | Value                                                             |
 | ------------------- | ----------------------------------------------------------------- |
@@ -106,6 +109,10 @@ through `env`, not with `${{ }}` inside `run`.
 - A branch name can have at most 25 characters, because the API stores no more.
 - GitHub gives no secrets to pull requests from forks, so the action fails
   there. Skip it for them, and do not switch to `pull_request_target`.
+- The severities count only the root workspace. Vulnerabilities in a nested
+  project with its own `composer.lock` are not counted, and the job fails if the
+  analysis has no root workspace. Malicious packages are read from every
+  workspace.
 - If several members imported the repository, the action uses the oldest
   project.
 

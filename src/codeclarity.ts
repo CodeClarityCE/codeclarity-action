@@ -394,13 +394,41 @@ export async function getResult(
 }
 
 /**
- * Reads the known malicious packages an ended analysis found. The API counts
- * them apart from the vulnerabilities, and answers them all at once.
+ * Reads the workspaces of an ended analysis. A nested project with its own lock
+ * file has a workspace of its own.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
- * @returns One entry per advisory, without its long description.
+ * @returns The workspaces' names.
+ */
+async function getWorkspaces(
+  connection: Connection,
+  projectId: string,
+  analysisId: string
+): Promise<string[]> {
+  const action = 'read the workspaces'
+  const { data } = await call<{ data?: { workspaces?: string[] } }>(
+    connection,
+    action,
+    `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`
+  )
+  // Without a workspace nothing would be checked, which must not pass.
+  if (!Array.isArray(data?.workspaces) || data.workspaces.length === 0) {
+    throw new Error(`Could not ${action}: unexpected answer`)
+  }
+  return data.workspaces
+}
+
+/**
+ * Reads the known malicious packages an ended analysis found in any workspace.
+ * The API counts them apart from the vulnerabilities.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns One entry per advisory and package version, without the advisory's
+ *   long description; direct if it is direct in any workspace.
  */
 export async function getMaliciousPackages(
   connection: Connection,
@@ -408,18 +436,32 @@ export async function getMaliciousPackages(
   analysisId: string
 ): Promise<MaliciousPackage[]> {
   const action = 'read the malicious packages'
-  const { data } = await call<{ data?: MaliciousPackage[] }>(
-    connection,
-    action,
-    `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?workspace=.`
-  )
-  if (!Array.isArray(data)) {
-    throw new Error(`Could not ${action}: unexpected answer`)
+  const found = new Map<string, MaliciousPackage>()
+  const workspaces = await getWorkspaces(connection, projectId, analysisId)
+  for (const workspace of workspaces) {
+    const { data } = await call<{ data?: MaliciousPackage[] }>(
+      connection,
+      action,
+      `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`
+    )
+    if (!Array.isArray(data)) {
+      throw new Error(`Could not ${action}: unexpected answer`)
+    }
+    for (const advisory of data) {
+      const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory
+      const key = JSON.stringify([
+        AdvisoryId,
+        AffectedDependency,
+        AffectedVersion
+      ])
+      found.set(key, {
+        AdvisoryId,
+        AffectedDependency,
+        AffectedVersion,
+        DirectDependency:
+          advisory.DirectDependency || found.get(key)?.DirectDependency === true
+      })
+    }
   }
-  return data.map((advisory) => ({
-    AdvisoryId: advisory.AdvisoryId,
-    AffectedDependency: advisory.AffectedDependency,
-    AffectedVersion: advisory.AffectedVersion,
-    DirectDependency: advisory.DirectDependency
-  }))
+  return [...found.values()]
 }

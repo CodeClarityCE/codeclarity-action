@@ -29197,26 +29197,58 @@ async function getResult(connection, projectId, analysisId) {
     return result;
 }
 /**
- * Reads the known malicious packages an ended analysis found. The API counts
- * them apart from the vulnerabilities, and answers them all at once.
+ * Reads the workspaces of an ended analysis. A nested project with its own lock
+ * file has a workspace of its own.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
- * @returns One entry per advisory, without its long description.
+ * @returns The workspaces' names.
+ */
+async function getWorkspaces(connection, projectId, analysisId) {
+    const action = 'read the workspaces';
+    const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`);
+    // Without a workspace nothing would be checked, which must not pass.
+    if (!Array.isArray(data?.workspaces) || data.workspaces.length === 0) {
+        throw new Error(`Could not ${action}: unexpected answer`);
+    }
+    return data.workspaces;
+}
+/**
+ * Reads the known malicious packages an ended analysis found in any workspace.
+ * The API counts them apart from the vulnerabilities.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @returns One entry per advisory and package version, without the advisory's
+ *   long description; direct if it is direct in any workspace.
  */
 async function getMaliciousPackages(connection, projectId, analysisId) {
     const action = 'read the malicious packages';
-    const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?workspace=.`);
-    if (!Array.isArray(data)) {
-        throw new Error(`Could not ${action}: unexpected answer`);
+    const found = new Map();
+    const workspaces = await getWorkspaces(connection, projectId, analysisId);
+    for (const workspace of workspaces) {
+        const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`);
+        if (!Array.isArray(data)) {
+            throw new Error(`Could not ${action}: unexpected answer`);
+        }
+        for (const advisory of data) {
+            const { AdvisoryId, AffectedDependency, AffectedVersion } = advisory;
+            const key = JSON.stringify([
+                AdvisoryId,
+                AffectedDependency,
+                AffectedVersion
+            ]);
+            found.set(key, {
+                AdvisoryId,
+                AffectedDependency,
+                AffectedVersion,
+                DirectDependency: advisory.DirectDependency || found.get(key)?.DirectDependency === true
+            });
+        }
     }
-    return data.map((advisory) => ({
-        AdvisoryId: advisory.AdvisoryId,
-        AffectedDependency: advisory.AffectedDependency,
-        AffectedVersion: advisory.AffectedVersion,
-        DirectDependency: advisory.DirectDependency
-    }));
+    return [...found.values()];
 }
 
 /**
@@ -29251,6 +29283,84 @@ function printable(text) {
     return String(text).replace(/[^\w.@/~+:!*'() -]/g, '?');
 }
 /**
+ * Fails the run with an error's message.
+ *
+ * @param error What was thrown.
+ */
+function fail(error) {
+    setFailed(error instanceof Error ? error.message : String(error));
+}
+/**
+ * Reports the vulnerabilities of an ended analysis and sets their output.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param failOn Which findings fail the run; the others only warn.
+ */
+async function reportVulnerabilities(connection, projectId, analysisId, failOn) {
+    const result = await getResult(connection, projectId, analysisId);
+    const severityLevels = [
+        {
+            key: 'critical',
+            count: result.data.number_of_critical,
+            fail: failOn.critical
+        },
+        { key: 'high', count: result.data.number_of_high, fail: failOn.high },
+        {
+            key: 'medium',
+            count: result.data.number_of_medium,
+            fail: failOn.medium
+        },
+        { key: 'low', count: result.data.number_of_low, fail: failOn.low },
+        // Vulnerabilities of severity none, and those without a score.
+        { key: 'info', count: result.data.number_of_none, fail: failOn.info }
+    ];
+    for (const level of severityLevels) {
+        if (level.count > 0) {
+            const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities';
+            const message = `CodeClarity found ${level.count} ${level.key} ${noun}`;
+            if (level.fail) {
+                setFailed(message);
+            }
+            else {
+                warning(message);
+            }
+        }
+    }
+    // Set outputs for other workflow steps to use
+    setOutput('vulnerabilities', result);
+}
+/**
+ * Names the known malicious packages of an ended analysis and sets their output.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param failOn Which findings fail the run; the others only warn.
+ */
+async function reportMaliciousPackages(connection, projectId, analysisId, failOn) {
+    const advisories = await getMaliciousPackages(connection, projectId, analysisId);
+    setOutput('maliciousPackages', advisories);
+    // A package version can have several advisories; it counts once.
+    const packages = new Set();
+    for (const advisory of advisories) {
+        const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`;
+        packages.add(name);
+        info(`Known malicious package: ${printable(name)} (${printable(advisory.AdvisoryId)})`);
+    }
+    if (packages.size > 0) {
+        const noun = packages.size === 1 ? 'package' : 'packages';
+        const message = `CodeClarity found ${packages.size} known malicious ${noun}`;
+        if (failOn.malicious) {
+            setFailed(message);
+        }
+        else {
+            warning(message);
+        }
+    }
+}
+/**
  * The main function for the action.
  *
  * @param timing How long to wait for the analysis; the tests shorten it.
@@ -29276,60 +29386,18 @@ async function run(timing) {
         const analysisId = await startAnalysis(connection, projectId, analyzer, branch);
         info(`Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`);
         await waitForAnalysis(connection, projectId, analysisId, timing);
-        const result = await getResult(connection, projectId, analysisId);
-        const severityLevels = [
-            {
-                key: 'critical',
-                count: result.data.number_of_critical,
-                fail: failOn.critical
-            },
-            { key: 'high', count: result.data.number_of_high, fail: failOn.high },
-            {
-                key: 'medium',
-                count: result.data.number_of_medium,
-                fail: failOn.medium
-            },
-            { key: 'low', count: result.data.number_of_low, fail: failOn.low },
-            // Vulnerabilities of severity none, and those without a score.
-            { key: 'info', count: result.data.number_of_none, fail: failOn.info }
-        ];
-        for (const level of severityLevels) {
-            if (level.count > 0) {
-                const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities';
-                const message = `CodeClarity found ${level.count} ${level.key} ${noun}`;
-                if (level.fail) {
-                    setFailed(message);
-                }
-                else {
-                    warning(message);
-                }
+        // The run fails if either read does, but still reports the other one.
+        for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
+            try {
+                await report(connection, projectId, analysisId, failOn);
             }
-        }
-        // Set outputs for other workflow steps to use
-        setOutput('vulnerabilities', result);
-        const advisories = await getMaliciousPackages(connection, projectId, analysisId);
-        setOutput('maliciousPackages', advisories);
-        // A package version can have several advisories; it counts once.
-        const packages = new Set();
-        for (const advisory of advisories) {
-            const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`;
-            packages.add(name);
-            info(`Known malicious package: ${printable(name)} (${printable(advisory.AdvisoryId)})`);
-        }
-        if (packages.size > 0) {
-            const noun = packages.size === 1 ? 'package' : 'packages';
-            const message = `CodeClarity found ${packages.size} known malicious ${noun}`;
-            if (failOn.malicious) {
-                setFailed(message);
-            }
-            else {
-                warning(message);
+            catch (error) {
+                fail(error);
             }
         }
     }
     catch (error) {
-        // Fail the workflow run if an error occurs
-        setFailed(error instanceof Error ? error.message : String(error));
+        fail(error);
     }
 }
 

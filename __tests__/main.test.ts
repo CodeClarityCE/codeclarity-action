@@ -1,6 +1,7 @@
 /**
  * Unit tests for src/main.ts: a whole run against a stubbed API.
  */
+import { readFileSync } from 'node:fs'
 import { jest } from '@jest/globals'
 import { stubApi, type Answer } from '../__fixtures__/api.js'
 import * as core from '../__fixtures__/core.js'
@@ -24,6 +25,12 @@ const advisory = (name: string, version = '1.2.3', id = 'MAL-2026-1') => ({
   Details: 'A long description'
 })
 
+const results = `GET ${org}/projects/p/analysis/an`
+
+/** The route that reads a workspace's malicious packages. */
+const maliciousRoute = (workspace: string) =>
+  `${results}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`
+
 /**
  * Stubs a run whose analysis passes through these statuses to these counts and
  * this answer about malicious packages.
@@ -31,7 +38,8 @@ const advisory = (name: string, version = '1.2.3', id = 'MAL-2026-1') => ({
 function stubRun(
   counts = none,
   statuses = ['started', 'completed'],
-  malicious: Answer = { body: { data: [] } }
+  malicious: Answer = { body: { data: [] } },
+  routes: Record<string, Answer> = {}
 ) {
   return stubApi({
     [`GET ${org}/projects`]: {
@@ -59,13 +67,33 @@ function stubRun(
       }
     },
     [`GET ${org}/projects/p/analysis/an/vulnerabilities/malicious-packages`]:
-      malicious
+      malicious,
+    [`${results}/sbom/workspaces`]: { body: { data: { workspaces: ['.'] } } },
+    ...routes
   })
 }
 
 /** Stubs a run that finds no vulnerabilities, only these advisories. */
 const stubMalicious = (...advisories: unknown[]) =>
   stubRun(none, ['completed'], { body: { data: advisories } })
+
+/** Stubs a run without vulnerabilities, with an answer for each workspace. */
+const stubWorkspaces = (
+  answers: Record<string, Answer>,
+  routes: Record<string, Answer> = {}
+) =>
+  stubRun(none, ['completed'], undefined, {
+    [`${results}/sbom/workspaces`]: {
+      body: { data: { workspaces: Object.keys(answers) } }
+    },
+    ...Object.fromEntries(
+      Object.entries(answers).map(([name, answer]) => [
+        maliciousRoute(name),
+        answer
+      ])
+    ),
+    ...routes
+  })
 
 describe('main.ts', () => {
   const env = process.env
@@ -118,6 +146,7 @@ describe('main.ts', () => {
       `GET ${org}/projects/p/analyses/an`,
       `GET ${org}/projects/p/analyses/an`,
       `GET ${org}/projects/p/analysis/an/vulnerabilities/stats?workspace=.`,
+      `${results}/sbom/workspaces`,
       `GET ${org}/projects/p/analysis/an/vulnerabilities/malicious-packages?workspace=.`
     ])
   })
@@ -222,6 +251,108 @@ describe('main.ts', () => {
     ])
   })
 
+  it('fails on a malicious package outside the root workspace', async () => {
+    stubWorkspaces({
+      '.': { body: { data: [] } },
+      'packages/a&b/composer.json': { body: { data: [advisory('nested')] } }
+    })
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: nested@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 1 known malicious package']
+    ])
+  })
+
+  it('merges workspaces, direct if any workspace says so', async () => {
+    const entry = (name: string, DirectDependency: boolean) => ({
+      ...advisory(name),
+      DirectDependency
+    })
+    stubWorkspaces({
+      '.': { body: { data: [entry('evil', false), entry('bad', true)] } },
+      'packages/a': { body: { data: [entry('evil', true)] } },
+      'packages/b': {
+        body: { data: [entry('evil', false), entry('bad', false)] }
+      }
+    })
+
+    await run(timing)
+
+    const merged = (name: string) => ({
+      AdvisoryId: 'MAL-2026-1',
+      AffectedDependency: name,
+      AffectedVersion: '1.2.3',
+      DirectDependency: true
+    })
+    expect(core.setOutput).toHaveBeenCalledWith('maliciousPackages', [
+      merged('evil'),
+      merged('bad')
+    ])
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 2 known malicious packages']
+    ])
+  })
+
+  it('fails when one workspace cannot be read', async () => {
+    stubWorkspaces({
+      '.': { body: { data: [] } },
+      'packages/a': { status: 500, body: {} }
+    })
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      [expect.stringContaining('Could not read the malicious packages')]
+    ])
+  })
+
+  it.each([
+    ['a server error', { status: 500, body: {} }],
+    ['an answer without a list', { body: { data: {} } }],
+    ['an empty list', { body: { data: { workspaces: [] } } }]
+  ])('fails on %s about the workspaces', async (_, answer) => {
+    stubRun(none, ['completed'], undefined, {
+      [`${results}/sbom/workspaces`]: answer
+    })
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      [expect.stringContaining('Could not read the workspaces')]
+    ])
+  })
+
+  it('names malicious packages when the stats cannot be read', async () => {
+    stubWorkspaces(
+      { default: { body: { data: [advisory('evil')] } } },
+      {
+        [`${results}/vulnerabilities/stats`]: {
+          status: 404,
+          body: { error_message: 'Unknown workspace' }
+        }
+      }
+    )
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      ['Could not read the results: Unknown workspace (HTTP 404)']
+    ])
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: evil@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 1 known malicious package']
+    ])
+  })
+
   it('keeps workflow commands in a package name out of the log', async () => {
     stubMalicious(
       advisory('a\r\n::stop-commands::x', '1\u2028##[add-mask]y', '\u001b[2K')
@@ -259,6 +390,20 @@ describe('main.ts', () => {
       )
     }
   )
+
+  it.each([
+    'failOnCritical',
+    'failOnHigh',
+    'failOnMedium',
+    'failOnLow',
+    'failOnInfo',
+    'failOnMalicious'
+  ])('turns %s on by default in action.yml', (name) => {
+    const action = readFileSync('action.yml', 'utf8')
+    const input = new RegExp(`^  ${name}:\\n((?:    .*\\n)+)`, 'm').exec(action)
+
+    expect(input?.[1]).toMatch(/^ {4}default: 'true'$/m)
+  })
 
   it('fails without results when the analysis fails', async () => {
     const calls = stubRun(none, ['started', 'failure'])
