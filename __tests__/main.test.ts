@@ -1,120 +1,733 @@
 /**
- * Unit tests for the action's main functionality, src/main.ts
- *
- * To mock dependencies in ESM, you can create fixtures that export mock
- * functions and objects. For example, the core module is mocked in this test,
- * so that the actual '@actions/core' module is not imported.
+ * Unit tests for src/main.ts: a whole run against a stubbed API.
  */
+import { readFileSync } from 'node:fs'
 import { jest } from '@jest/globals'
+import { stubApi, type Answer } from '../__fixtures__/api.js'
 import * as core from '../__fixtures__/core.js'
-import {
-  authenticate,
-  getUser,
-  getOrganization,
-  getProject,
-  getAnalyzer,
-  getGithuIntegration,
-  getResult,
-  importProject,
-  startAnalysis
-} from '../__fixtures__/codeclarity.js'
-import { vulnerabilityReponseBody } from '../src/codeclarity.js'
 
 // Mocks should be declared before the module being tested is imported.
 jest.unstable_mockModule('@actions/core', () => core)
-jest.unstable_mockModule('../src/codeclarity.js', () => ({
-  authenticate,
-  getUser,
-  getOrganization,
-  getProject,
-  getAnalyzer,
-  getGithuIntegration,
-  getResult,
-  importProject,
-  startAnalysis
-}))
-
-// The module being tested should be imported dynamically. This ensures that the
-// mocks are used in place of any actual dependencies.
 const { run } = await import('../src/main.js')
 
-describe('main.ts', () => {
-  beforeEach(() => {
-    // Set the action's inputs as return values from core.getInput().
-    core.getInput.mockImplementation(() => '500')
-    core.getInput.mockImplementation(() => '500')
-    core.getInput.mockImplementation(() => '500')
-    core.getInput.mockImplementation(() => '500')
+const org = '/api/org/org-1'
+const timing = {
+  timeout: 1000,
+  interval: 1,
+  maxInterval: 1,
+  exceptionsTimeout: 20,
+  exceptionsInterval: 1,
+  settle: 0
+}
+const none = { critical: 0, high: 0, medium: 0, low: 0, none: 0 }
 
-    process.env.EMAIL = 'john.doe@codeclarity.io'
-    process.env.PASSWORD = 'ThisIs4Str0ngP4ssW0rd?'
-    // branch
-    // serverUrl
-    // projectName
-    // analyzerName
+let inputs: Record<string, string>
 
-    // Mock the wait function so that it does not actually wait.
-    authenticate.mockImplementation(() => Promise.resolve('done!'))
-    getUser.mockImplementation(() => Promise.resolve('user'))
-    getOrganization.mockImplementation(() => Promise.resolve('user'))
-    getProject.mockImplementation(() => Promise.resolve('user'))
-    getAnalyzer.mockImplementation(() => Promise.resolve('user'))
-    getGithuIntegration.mockImplementation(() => Promise.resolve('user'))
-    importProject.mockImplementation(() => Promise.resolve('user'))
-    startAnalysis.mockImplementation(() => Promise.resolve('user'))
+/** One advisory, as the API answers it. */
+const advisory = (name: string, version = '1.2.3', id = 'MAL-2026-1') => ({
+  AdvisoryId: id,
+  AffectedDependency: name,
+  AffectedVersion: version,
+  DirectDependency: true,
+  Details: 'A long description'
+})
 
-    const test: vulnerabilityReponseBody = {
-      data: {
-        number_of_critical: 0,
-        number_of_high: 0,
-        number_of_medium: 0,
-        number_of_low: 0,
-        number_of_none: 0
-      },
-      status_code: 200
+const results = `GET ${org}/projects/p/analysis/an`
+
+/** The route that reads a workspace's malicious packages. */
+const maliciousRoute = (workspace: string) =>
+  `${results}/vulnerabilities/malicious-packages?${new URLSearchParams({ workspace })}`
+
+/**
+ * Stubs a run whose analysis passes through these statuses to these counts and
+ * this answer about malicious packages.
+ */
+function stubRun(
+  counts = none,
+  statuses = ['started', 'completed'],
+  malicious: Answer = { body: { data: [] } },
+  routes: Record<string, Answer> = {}
+) {
+  return stubApi({
+    [`GET ${org}/projects`]: {
+      body: {
+        data: [{ id: 'p', url: 'https://github.com/acme/api' }],
+        total_pages: 1
+      }
+    },
+    [`GET ${org}/analyzers`]: {
+      body: {
+        data: [{ id: 'a', name: 'Default Analyzer', steps: [] }],
+        total_pages: 1
+      }
+    },
+    [`POST ${org}/projects/p/analyses`]: { status: 201, body: { id: 'an' } },
+    [`GET ${org}/projects/p/analyses/an`]: statuses.map((status) => ({
+      body: { data: { status } }
+    })),
+    [`GET ${org}/projects/p/analysis/an/vulnerabilities/stats`]: {
+      body: {
+        status_code: 200,
+        data: Object.fromEntries(
+          Object.entries(counts).map(([key, n]) => [`number_of_${key}`, n])
+        )
+      }
+    },
+    [`GET ${org}/projects/p/analysis/an/vulnerabilities/malicious-packages`]:
+      malicious,
+    [`${results}/sbom/workspaces`]: { body: { data: { workspaces: ['.'] } } },
+    ...routes
+  })
+}
+
+/** Stubs a run that finds no vulnerabilities, only these advisories. */
+const stubMalicious = (...advisories: unknown[]) =>
+  stubRun(none, ['completed'], { body: { data: advisories } })
+
+const noLockfile =
+  'package.json has no lockfile (package-lock.json, yarn.lock, pnpm-lock.yaml)'
+
+/** Stubs a run whose analysis has these steps, as the API answers them. */
+const stubSteps = (steps: unknown, counts = none) =>
+  stubRun(counts, [], undefined, {
+    [`GET ${org}/projects/p/analyses/an`]: {
+      body: { data: { status: 'completed', steps } }
     }
-    getResult.mockImplementation(() => Promise.resolve(test))
+  })
+
+/** Stubs a run whose SBOM step skipped these folders. */
+const stubSkipped = (folders: unknown[], counts = none) =>
+  stubSteps(
+    [
+      [
+        { Name: 'js-sbom', Result: { sbomKey: 'k', skipped_folders: folders } },
+        { Name: 'php-sbom', Result: { skip_reason: 'does not apply' } }
+      ],
+      [{ Name: 'vuln-finder', Result: null }]
+    ],
+    counts
+  )
+
+/** Stubs a run without vulnerabilities, with an answer for each workspace. */
+const stubWorkspaces = (
+  answers: Record<string, Answer>,
+  routes: Record<string, Answer> = {}
+) =>
+  stubRun(none, ['completed'], undefined, {
+    [`${results}/sbom/workspaces`]: {
+      body: { data: { workspaces: Object.keys(answers) } }
+    },
+    ...Object.fromEntries(
+      Object.entries(answers).map(([name, answer]) => [
+        maliciousRoute(name),
+        answer
+      ])
+    ),
+    ...routes
+  })
+
+describe('main.ts', () => {
+  const env = process.env
+
+  beforeEach(() => {
+    process.env = {
+      ...env,
+      CODECLARITY_URL: 'https://cc.test/api',
+      CODECLARITY_ORG: 'org-1',
+      CODECLARITY_TOKEN: 'test-token'
+    }
+    delete process.env.EMAIL
+    delete process.env.PASSWORD
+    inputs = {
+      branch: 'main',
+      serverUrl: 'https://github.com',
+      projectName: 'acme/api',
+      analyzerName: 'Default Analyzer',
+      failOnCritical: 'false',
+      failOnHigh: 'false',
+      failOnMedium: 'false',
+      failOnLow: 'false',
+      failOnInfo: 'false',
+      failOnMalicious: 'true',
+      allowSkippedFolders: 'false'
+    }
+    // Like the real ones: an unknown input reads as empty, which no boolean is.
+    core.getInput.mockImplementation((name) => inputs[name] ?? '')
+    core.getBooleanInput.mockImplementation((name) => {
+      const value = inputs[name] ?? ''
+      if (/^(true|True|TRUE)$/.test(value)) return true
+      if (/^(false|False|FALSE)$/.test(value)) return false
+      throw new TypeError(`Not a boolean: ${name}`)
+    })
   })
 
   afterEach(() => {
-    jest.resetAllMocks()
+    process.env = env
+    jest.restoreAllMocks()
   })
 
-  it(
-    'Sets the vulnerabilities output',
-    async () => {
-      await run()
+  it('reads the results only once the analysis has ended', async () => {
+    const calls = stubRun()
 
-      // Verify the time output was set.
-      expect(core.setOutput).toHaveBeenNthCalledWith(
-        1,
-        'vulnerabilities',
-        // Simple regex to match a time string in the format HH:MM:SS.
-        expect.objectContaining({ status_code: 200 })
+    await run(timing)
+
+    expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
+      `GET ${org}/projects?page=0&entries_per_page=100`,
+      `GET ${org}/analyzers?page=0&entries_per_page=100`,
+      `POST ${org}/projects/p/analyses`,
+      `GET ${org}/projects/p/analyses/an`,
+      `GET ${org}/projects/p/analyses/an`,
+      `GET ${org}/projects/p/analysis/an/vulnerabilities/stats?workspace=.`,
+      `${results}/sbom/workspaces`,
+      `GET ${org}/projects/p/analysis/an/vulnerabilities/malicious-packages?workspace=.`
+    ])
+  })
+
+  it('warns and still reads the results when exceptions do not apply in time', async () => {
+    stubRun({ ...none, high: 1 }, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: {
+        body: { data: { status: 'completed', exceptions_applied: false } }
+      }
+    })
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      [
+        'Exceptions do not apply to analysis an yet. Excepted vulnerabilities may still be counted'
+      ],
+      ['CodeClarity found 1 high vulnerability']
+    ])
+    expect(core.setOutput).toHaveBeenCalledWith(
+      'vulnerabilities',
+      expect.anything()
+    )
+  })
+
+  it('fails with the real error when the token is refused during the wait', async () => {
+    const refused = { status: 401, body: {} }
+    const calls = stubRun(none, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: [
+        { body: { data: { status: 'completed', exceptions_applied: false } } },
+        refused
+      ],
+      [`${results}/vulnerabilities/stats`]: refused,
+      [`${results}/sbom/workspaces`]: refused
+    })
+
+    await run(timing)
+
+    expect(
+      calls.filter((call) => call.path.endsWith('/analyses/an'))
+    ).toHaveLength(2)
+    expect(core.warning.mock.calls).toEqual([
+      [expect.stringContaining('HTTP 401')]
+    ])
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining('Could not read the results: HTTP 401')
+    )
+  })
+
+  it('sets the vulnerabilities output and masks the token', async () => {
+    stubRun()
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning).not.toHaveBeenCalled()
+    expect(core.setSecret).toHaveBeenCalledWith('test-token')
+    expect(core.setOutput).toHaveBeenCalledWith(
+      'vulnerabilities',
+      expect.objectContaining({
+        status_code: 200,
+        data: expect.objectContaining({ number_of_critical: 0 })
+      })
+    )
+  })
+
+  it.each([
+    ['critical', 'failOnCritical', 'critical'],
+    ['high', 'failOnHigh', 'high'],
+    ['medium', 'failOnMedium', 'medium'],
+    ['low', 'failOnLow', 'low'],
+    ['none', 'failOnInfo', 'info']
+  ])('counts %s and fails on it only with %s', async (key, input, label) => {
+    const message = `CodeClarity found 2 ${label} vulnerabilities`
+    stubRun({ ...none, [key]: 2 })
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([[message]])
+
+    core.warning.mockClear()
+    inputs[input] = 'True'
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([[message]])
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  it('passes and sets an empty output without malicious packages', async () => {
+    stubMalicious()
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning).not.toHaveBeenCalled()
+    expect(core.setOutput).toHaveBeenCalledWith('maliciousPackages', [])
+  })
+
+  it('names a malicious package and fails on it', async () => {
+    stubMalicious(advisory('@evil/pkg'))
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: @evil/pkg@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 1 known malicious package']
+    ])
+    expect(core.setOutput).toHaveBeenCalledWith('maliciousPackages', [
+      {
+        AdvisoryId: 'MAL-2026-1',
+        AffectedDependency: '@evil/pkg',
+        AffectedVersion: '1.2.3',
+        DirectDependency: true
+      }
+    ])
+  })
+
+  it('only warns about malicious packages without failOnMalicious', async () => {
+    stubMalicious(advisory('evil'))
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: evil@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 1 known malicious package']
+    ])
+  })
+
+  it('counts a package version with two advisories once', async () => {
+    stubMalicious(
+      advisory('evil', '1.0.0', 'MAL-2026-1'),
+      advisory('evil', '1.0.0', 'MAL-2026-2'),
+      advisory('evil', '2.0.0', 'MAL-2026-2')
+    )
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 2 known malicious packages']
+    ])
+  })
+
+  it('fails on a malicious package outside the root workspace', async () => {
+    stubWorkspaces({
+      '.': { body: { data: [] } },
+      'packages/a&b/composer.json': { body: { data: [advisory('nested')] } }
+    })
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: nested@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 1 known malicious package']
+    ])
+  })
+
+  it('merges workspaces, direct if any workspace says so', async () => {
+    const entry = (name: string, DirectDependency: boolean) => ({
+      ...advisory(name),
+      DirectDependency
+    })
+    stubWorkspaces({
+      '.': { body: { data: [entry('evil', false), entry('bad', true)] } },
+      'packages/a': { body: { data: [entry('evil', true)] } },
+      'packages/b': {
+        body: { data: [entry('evil', false), entry('bad', false)] }
+      }
+    })
+
+    await run(timing)
+
+    const merged = (name: string) => ({
+      AdvisoryId: 'MAL-2026-1',
+      AffectedDependency: name,
+      AffectedVersion: '1.2.3',
+      DirectDependency: true
+    })
+    expect(core.setOutput).toHaveBeenCalledWith('maliciousPackages', [
+      merged('evil'),
+      merged('bad')
+    ])
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 2 known malicious packages']
+    ])
+  })
+
+  it('reports what it found when some workspaces cannot be read', async () => {
+    stubWorkspaces({
+      'packages/a': { body: { data: [advisory('evil')] } },
+      '../b\n::error::x': { status: 500, body: {} },
+      'packages/c': { body: { data: null } },
+      'packages/d': { body: { data: [advisory('late')] } }
+    })
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      [
+        'Could not read the malicious packages of workspace ../b?::error::x: HTTP 500'
+      ],
+      [
+        'Could not read the malicious packages of workspace packages/c: unexpected answer'
+      ]
+    ])
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 2 known malicious packages'],
+      [
+        'The list of malicious packages is incomplete: 2 workspaces could not be read'
+      ]
+    ])
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: late@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.setOutput).toHaveBeenCalledWith('maliciousPackages', [
+      expect.objectContaining({ AffectedDependency: 'evil' }),
+      expect.objectContaining({ AffectedDependency: 'late' })
+    ])
+  })
+
+  it('sets no empty output when a workspace cannot be read', async () => {
+    stubWorkspaces({
+      '.': { body: { data: [] } },
+      'packages/a': { status: 500, body: {} }
+    })
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed).toHaveBeenCalledTimes(1)
+    expect(core.warning.mock.calls).toEqual([
+      [
+        'The list of malicious packages is incomplete: 1 workspace could not be read'
+      ]
+    ])
+    expect(core.setOutput).not.toHaveBeenCalledWith(
+      'maliciousPackages',
+      expect.anything()
+    )
+  })
+
+  it.each([
+    ['a server error', { status: 500, body: {} }],
+    ['an answer without a list', { body: { data: {} } }],
+    ['an empty list', { body: { data: { workspaces: [] } } }]
+  ])('fails on %s about the workspaces', async (_, answer) => {
+    stubRun(none, ['completed'], undefined, {
+      [`${results}/sbom/workspaces`]: answer
+    })
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      [expect.stringContaining('Could not read the workspaces')]
+    ])
+  })
+
+  it('names malicious packages when the stats cannot be read', async () => {
+    stubWorkspaces(
+      { default: { body: { data: [advisory('evil')] } } },
+      {
+        [`${results}/vulnerabilities/stats`]: {
+          status: 404,
+          body: { error_message: 'Unknown workspace' }
+        }
+      }
+    )
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      ['Could not read the results: Unknown workspace (HTTP 404)']
+    ])
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: evil@1.2.3 (MAL-2026-1)'
+    )
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 1 known malicious package']
+    ])
+  })
+
+  it('keeps workflow commands in a package name out of the log', async () => {
+    stubMalicious(
+      advisory('a\r\n::stop-commands::x', '1\u2028##[add-mask]y', '\u001b[2K')
+    )
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      'Known malicious package: a??::stop-commands::x@1????add-mask?y (??2K)'
+    )
+  })
+
+  it.each([
+    ['a server error', { status: 500, body: { error_message: 'No result' } }],
+    ['an answer without a list', { body: { data: null } }]
+  ])(
+    'fails on %s about malicious packages, even without failOnMalicious',
+    async (_, answer) => {
+      stubRun({ ...none, high: 1 }, ['completed'], answer)
+      inputs.failOnMalicious = 'false'
+
+      await run(timing)
+
+      expect(core.setFailed).toHaveBeenCalledTimes(1)
+      expect(core.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining('Could not read the malicious packages')
       )
-    },
-    1000 * 60
+      // The severities were read, so they are still reported.
+      expect(core.warning).toHaveBeenCalledWith(
+        'CodeClarity found 1 high vulnerability'
+      )
+      expect(core.setOutput).not.toHaveBeenCalledWith(
+        'maliciousPackages',
+        expect.anything()
+      )
+    }
   )
 
-  it(
-    'Sets a failed status',
-    async () => {
-      // Clear the getInput mock and return an invalid value.
-      core.getInput.mockClear().mockReturnValueOnce('this is not a number')
+  it.each([
+    'failOnCritical',
+    'failOnHigh',
+    'failOnMedium',
+    'failOnLow',
+    'failOnInfo',
+    'failOnMalicious'
+  ])('turns %s on by default in action.yml', (name) => {
+    const action = readFileSync('action.yml', 'utf8')
+    const input = new RegExp(`^  ${name}:\\n((?:    .*\\n)+)`, 'm').exec(action)
 
-      // Clear the wait mock and return a rejected promise.
-      authenticate
-        .mockClear()
-        .mockRejectedValueOnce(new Error('milliseconds is not a number'))
+    expect(input?.[1]).toMatch(/^ {4}default: 'true'$/m)
+  })
 
-      await run()
+  it.each([
+    'failOnCritical',
+    'failOnHigh',
+    'failOnMedium',
+    'failOnLow',
+    'failOnInfo',
+    'failOnMalicious'
+  ])('fails on a skipped folder with only %s', async (name) => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }])
+    inputs.failOnMalicious = 'false'
+    inputs[name] = 'true'
 
-      // Verify that the action was marked as failed.
-      expect(core.setFailed).toHaveBeenNthCalledWith(
-        1,
-        'milliseconds is not a number'
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      `Skipped folder: examples/demo: ${noLockfile}`
+    )
+    expect(core.setFailed.mock.calls).toEqual([
+      [
+        'The analysis is incomplete: 1 folder was skipped. Set allowSkippedFolders to true to accept that'
+      ]
+    ])
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  it('only warns about a skipped folder when no failOn input is on', async () => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }])
+    inputs.failOnMalicious = 'false'
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith(
+      `Skipped folder: examples/demo: ${noLockfile}`
+    )
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      ['The analysis is incomplete: 1 folder was skipped']
+    ])
+  })
+
+  it('accepts skipped folders with allowSkippedFolders and keeps the thresholds', async () => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }], {
+      ...none,
+      high: 1
+    })
+    inputs.failOnHigh = 'true'
+    inputs.allowSkippedFolders = 'true'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 1 high vulnerability']
+    ])
+    expect(core.warning.mock.calls).toEqual([
+      ['The analysis is incomplete: 1 folder was skipped']
+    ])
+  })
+
+  it('reports the vulnerabilities and sets the outputs before it fails on skipped folders', async () => {
+    stubSkipped([{ path: 'examples/demo', reason: noLockfile }], {
+      ...none,
+      high: 1
+    })
+
+    await run(timing)
+
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 1 high vulnerability']
+    ])
+    expect(core.setOutput.mock.calls.map(([name]) => name)).toEqual([
+      'vulnerabilities',
+      'maliciousPackages'
+    ])
+    expect(core.setFailed).toHaveBeenCalledTimes(1)
+    expect(core.setFailed.mock.invocationCallOrder[0]).toBeGreaterThan(
+      Math.max(...core.setOutput.mock.invocationCallOrder)
+    )
+  })
+
+  it('reports skipped folders when the results cannot be read', async () => {
+    stubRun(none, [], undefined, {
+      [`GET ${org}/projects/p/analyses/an`]: {
+        body: {
+          data: {
+            status: 'completed',
+            steps: [
+              [{ Result: { skipped_folders: [{ path: 'a', reason: 'b' }] } }]
+            ]
+          }
+        }
+      },
+      [`${results}/vulnerabilities/stats`]: { status: 404, body: {} }
+    })
+
+    await run(timing)
+
+    expect(core.info).toHaveBeenCalledWith('Skipped folder: a: b')
+    expect(core.setFailed).toHaveBeenCalledTimes(2)
+  })
+
+  it('lists at most 20 skipped folders, each once', async () => {
+    const folders = Array.from({ length: 50 }, (_, i) => ({
+      path: `examples/${i}`,
+      reason: noLockfile
+    }))
+    // Two plugins can report the same folder.
+    stubSkipped([...folders, ...folders])
+
+    await run(timing)
+
+    const listed = core.info.mock.calls
+      .map(([line]) => line)
+      .filter((line) => line.startsWith('Skipped folder: '))
+    expect(listed).toHaveLength(20)
+    expect(core.info).toHaveBeenCalledWith('and 30 more skipped folders')
+    expect(core.setFailed).toHaveBeenCalledWith(
+      expect.stringContaining('50 folders were skipped')
+    )
+  })
+
+  it('keeps workflow commands in a skipped folder out of the log', async () => {
+    stubSkipped([
+      { path: 'a\r\n::error::x', reason: '\u001b[2K\u2028##[error]y\u202e' },
+      { path: '::add-mask::z', reason: 'r'.repeat(500) },
+      { path: 7 }
+    ])
+
+    await run(timing)
+
+    const listed = core.info.mock.calls
+      .map(([line]) => line)
+      .filter((line) => line.startsWith('Skipped folder: '))
+    expect(listed).toEqual([
+      'Skipped folder: a??::error::x: ??2K????error?y?',
+      `Skipped folder: ::add-mask::z: ${'r'.repeat(200)}...`,
+      'Skipped folder: unnamed folder: no reason given'
+    ])
+  })
+
+  it.each([
+    ['no steps', undefined],
+    ['steps without the field', [[{ Name: 'js-sbom', Result: {} }]]],
+    ['an empty list', [[{ Result: { skipped_folders: [] } }]]],
+    ['a null list', [[{ Result: { skipped_folders: null } }]]],
+    ['steps of another shape', [null, [null, { Result: 'text' }], 'x']]
+  ])('passes without a warning on %s', async (_, steps) => {
+    stubSteps(steps)
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning).not.toHaveBeenCalled()
+  })
+
+  it('leaves allowSkippedFolders off by default in action.yml', () => {
+    expect(readFileSync('action.yml', 'utf8')).toMatch(
+      /^ {2}allowSkippedFolders:\n(?: {4}.*\n)* {4}default: 'false'$/m
+    )
+  })
+
+  it('fails without results when the analysis fails', async () => {
+    const calls = stubRun(none, ['started', 'failure'])
+
+    await run(timing)
+
+    expect(core.setFailed).toHaveBeenCalledWith('Analysis an ended as failure')
+    expect(core.setOutput).not.toHaveBeenCalled()
+    expect(calls.some((call) => call.path.includes('/stats'))).toBe(false)
+  })
+
+  it.each([
+    ['failOnHigh', 'yes', 'Not a boolean: failOnHigh'],
+    ['failOnMalicious', 'no', 'Not a boolean: failOnMalicious'],
+    [
+      'branch',
+      'feat/a-branch-name-that-is-too-long',
+      'the API stores at most 25'
+    ]
+  ])(
+    'refuses a wrong %s before calling the API',
+    async (name, value, error) => {
+      const calls = stubRun()
+      inputs[name] = value
+
+      await run(timing)
+
+      expect(calls).toHaveLength(0)
+      expect(core.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining(error)
       )
-    },
-    1000 * 60
+    }
   )
+
+  it('names the missing variables and the retired ones', async () => {
+    const calls = stubRun()
+    delete process.env.CODECLARITY_ORG
+    delete process.env.CODECLARITY_TOKEN
+    process.env.EMAIL = 'someone@example.com'
+
+    await run(timing)
+
+    expect(calls).toHaveLength(0)
+    expect(core.setFailed).toHaveBeenCalledWith(
+      'Missing environment variables: CODECLARITY_ORG, CODECLARITY_TOKEN. EMAIL, PASSWORD and DOMAIN are no longer used: sign in with an Organization token'
+    )
+  })
 })

@@ -1,197 +1,256 @@
 import * as core from '@actions/core'
 import {
-  authenticate,
+  assertBranchFits,
   getAnalyzer,
-  getGithuIntegration,
-  getOrganization,
+  getMaliciousPackages,
   getProject,
   getResult,
-  getUser,
-  importProject,
-  startAnalysis
+  printable,
+  startAnalysis,
+  waitForAnalysis,
+  type Connection,
+  type SkippedFolder,
+  type Timing
 } from './codeclarity.js'
+
+/**
+ * Reads the instance, organization and token from the environment, under the
+ * names the codeclarity CLI uses.
+ *
+ * @returns The connection.
+ */
+function readConnection(): Connection {
+  const names = ['CODECLARITY_URL', 'CODECLARITY_ORG', 'CODECLARITY_TOKEN']
+  const missing = names.filter((name) => !process.env[name])
+  if (missing.length > 0) {
+    let message = `Missing environment variables: ${missing.join(', ')}`
+    if (process.env.EMAIL || process.env.PASSWORD) {
+      message +=
+        '. EMAIL, PASSWORD and DOMAIN are no longer used: sign in with an Organization token'
+    }
+    throw new Error(message)
+  }
+  const [url, organizationId, token] = names.map((name) => process.env[name]!)
+  core.setSecret(token)
+  return { url, organizationId, token }
+}
+
+/** Which findings fail the run. */
+type FailOn = Record<
+  'critical' | 'high' | 'medium' | 'low' | 'info' | 'malicious',
+  boolean
+>
+
+/** How many skipped folders the log lists. */
+const MAX_SKIPPED_SHOWN = 20
+
+/** How many characters of a folder's name or reason the log shows. */
+const MAX_SHOWN_LENGTH = 200
+
+/**
+ * Fails the run with an error's message.
+ *
+ * @param error What was thrown.
+ */
+function fail(error: unknown): void {
+  core.setFailed(error instanceof Error ? error.message : String(error))
+}
+
+/**
+ * Reports the vulnerabilities of an ended analysis and sets their output.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param failOn Which findings fail the run; the others only warn.
+ */
+async function reportVulnerabilities(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  failOn: FailOn
+): Promise<void> {
+  const result = await getResult(connection, projectId, analysisId)
+
+  const severityLevels = [
+    {
+      key: 'critical',
+      count: result.data.number_of_critical,
+      fail: failOn.critical
+    },
+    { key: 'high', count: result.data.number_of_high, fail: failOn.high },
+    {
+      key: 'medium',
+      count: result.data.number_of_medium,
+      fail: failOn.medium
+    },
+    { key: 'low', count: result.data.number_of_low, fail: failOn.low },
+    // Vulnerabilities of severity none, and those without a score.
+    { key: 'info', count: result.data.number_of_none, fail: failOn.info }
+  ]
+
+  for (const level of severityLevels) {
+    if (level.count > 0) {
+      const noun = level.count === 1 ? 'vulnerability' : 'vulnerabilities'
+      const message = `CodeClarity found ${level.count} ${level.key} ${noun}`
+      if (level.fail) {
+        core.setFailed(message)
+      } else {
+        core.warning(message)
+      }
+    }
+  }
+
+  // Set outputs for other workflow steps to use
+  core.setOutput('vulnerabilities', result)
+}
+
+/**
+ * Names the known malicious packages of an ended analysis and sets their output.
+ *
+ * @param connection The instance, organization and token.
+ * @param projectId The project's id.
+ * @param analysisId The analysis's id.
+ * @param failOn Which findings fail the run; the others only warn.
+ */
+async function reportMaliciousPackages(
+  connection: Connection,
+  projectId: string,
+  analysisId: string,
+  failOn: FailOn
+): Promise<void> {
+  const { advisories, errors } = await getMaliciousPackages(
+    connection,
+    projectId,
+    analysisId
+  )
+  // An empty output means none, so it needs every workspace.
+  if (advisories.length > 0 || errors.length === 0) {
+    core.setOutput('maliciousPackages', advisories)
+  }
+  // A package version can have several advisories; it counts once.
+  const packages = new Set<string>()
+  for (const advisory of advisories) {
+    const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`
+    packages.add(name)
+    core.info(
+      `Known malicious package: ${printable(name)} (${printable(advisory.AdvisoryId)})`
+    )
+  }
+  if (packages.size > 0) {
+    const noun = packages.size === 1 ? 'package' : 'packages'
+    const message = `CodeClarity found ${packages.size} known malicious ${noun}`
+    if (failOn.malicious) {
+      core.setFailed(message)
+    } else {
+      core.warning(message)
+    }
+  }
+  if (errors.length > 0) {
+    const noun = errors.length === 1 ? 'workspace' : 'workspaces'
+    core.warning(
+      `The list of malicious packages is incomplete: ${errors.length} ${noun} could not be read`
+    )
+    errors.forEach(fail)
+  }
+}
+
+/**
+ * Lists the folders an analysis skipped, so its results are not taken as complete.
+ *
+ * @param folders The skipped folders.
+ * @param failOn Which findings fail the run; if any do, a skipped folder does too.
+ * @param allowed Only warn, whatever failOn says.
+ */
+function reportSkippedFolders(
+  folders: SkippedFolder[],
+  failOn: FailOn,
+  allowed: boolean
+): void {
+  if (folders.length === 0) return
+  const shown = (text: string): string =>
+    text.length > MAX_SHOWN_LENGTH
+      ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
+      : printable(text)
+  for (const { path, reason } of folders.slice(0, MAX_SKIPPED_SHOWN)) {
+    core.info(`Skipped folder: ${shown(path)}: ${shown(reason)}`)
+  }
+  if (folders.length > MAX_SKIPPED_SHOWN) {
+    core.info(`and ${folders.length - MAX_SKIPPED_SHOWN} more skipped folders`)
+  }
+  const count =
+    folders.length === 1 ? '1 folder was' : `${folders.length} folders were`
+  const message = `The analysis is incomplete: ${count} skipped`
+  if (!allowed && Object.values(failOn).includes(true)) {
+    core.setFailed(`${message}. Set allowSkippedFolders to true to accept that`)
+  } else {
+    core.warning(message)
+  }
+}
 
 /**
  * The main function for the action.
  *
+ * @param timing How long to wait for the analysis; the tests shorten it.
  * @returns Resolves when the action is complete.
  */
-export async function run(): Promise<void> {
+export async function run(timing?: Timing): Promise<void> {
   try {
-    const branch: string = core.getInput('branch')
-    const serverUrl: string = core.getInput('serverUrl')
-    let projectName: string = core.getInput('projectName')
-    let analyzerName: string = core.getInput('analyzerName')
-
-    // Debug logs are only output if the `ACTIONS_STEP_DEBUG` secret is true
-    core.debug(
-      `Analyzing project ${projectName} on branch ${branch} with analyzer ${analyzerName} ...`
-    )
-
-    analyzerName = encodeURIComponent(analyzerName)
-    core.debug(`Sanitized analyzer name is ${analyzerName}`)
-    projectName = encodeURIComponent(projectName)
-    core.debug(`Sanitized analyzer name is ${projectName}`)
-
-    // Log the current timestamp, wait, then log the new timestamp
-    core.debug(new Date().toTimeString())
-
-    // Retrieving information stored in env vars
-    const email = process.env.EMAIL
-    const password = process.env.PASSWORD
-    if (!email || !password) {
-      const error = new Error('email or password env var empty')
-      core.setFailed(error.message)
-      return
+    const connection = readConnection()
+    const branch = core.getInput('branch')
+    const projectName = core.getInput('projectName')
+    // Read before anything starts: a value that is not a boolean throws.
+    const failOn: FailOn = {
+      critical: core.getBooleanInput('failOnCritical'),
+      high: core.getBooleanInput('failOnHigh'),
+      medium: core.getBooleanInput('failOnMedium'),
+      low: core.getBooleanInput('failOnLow'),
+      info: core.getBooleanInput('failOnInfo'),
+      malicious: core.getBooleanInput('failOnMalicious')
     }
-    const domain = process.env.DOMAIN || 'platform.codeclarity.io' // Read from environment variable or default
-    core.debug(domain)
+    const allowSkippedFolders = core.getBooleanInput('allowSkippedFolders')
+    assertBranchFits(branch)
 
-    // Authenticate
-    const userToken = await authenticate(email, password, domain)
-    core.debug('User token: ' + userToken)
-
-    // Retrieve User
-    const userId = await getUser(userToken, domain)
-    core.debug('User ID: ' + userId)
-
-    // Retrieve organization
-    const organizationId = await getOrganization(userToken, domain)
-    core.debug('Organization ID: ' + organizationId)
-
-    // Retrieve project
-    let projectId = await getProject(
-      userToken,
-      organizationId,
-      projectName,
-      domain
+    const projectId = await getProject(
+      connection,
+      core.getInput('serverUrl'),
+      projectName
     )
-    core.debug('Project ID: ' + projectId)
-
-    if (projectId == '') {
-      // Retrieve integration
-      const integrationId = await getGithuIntegration(
-        userToken,
-        organizationId,
-        domain
-      )
-      core.debug('Integration ID: ' + integrationId)
-
-      projectId = await importProject(
-        userToken,
-        serverUrl,
-        domain,
-        organizationId,
-        integrationId,
-        core.getInput('projectName')
-      )
-      core.debug('Integration ID: ' + projectId)
-    }
-
-    // Retrieve analyzer
-    const analyzerId = await getAnalyzer(
-      userToken,
-      organizationId,
-      analyzerName,
-      domain
+    const analyzer = await getAnalyzer(
+      connection,
+      core.getInput('analyzerName')
     )
-    core.debug('Analyzer ID: ' + analyzerId)
-
-    // Start analysis
     const analysisId = await startAnalysis(
-      userToken,
-      domain,
-      organizationId,
+      connection,
       projectId,
-      analyzerId,
+      analyzer,
       branch
     )
-
-    if (!analysisId) {
-      core.setFailed('Failed to start analysis: no analysis ID returned')
-      return
-    }
-
-    core.debug('Analysis ID: ' + analysisId)
-
-    // Fetch results
-
-    // Wait 15 seconds
-    await new Promise((resolve) => setTimeout(resolve, 15000))
-
-    let result = await getResult(
-      userToken,
-      organizationId,
+    core.info(
+      `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
+    )
+    const { notApplied, skippedFolders } = await waitForAnalysis(
+      connection,
       projectId,
       analysisId,
-      domain
+      timing
     )
-
-    if (result.status_code === 500) {
-      core.debug('Initial attempt failed. Retrying...')
-      // Wait 30 seconds before retrying
-      await new Promise((resolve) => setTimeout(resolve, 30000))
-      result = await getResult(
-        userToken,
-        organizationId,
-        projectId,
-        analysisId,
-        domain
+    if (notApplied) {
+      core.warning(
+        `${notApplied}. Excepted vulnerabilities may still be counted`
       )
     }
 
-    if (!result.data || typeof result.data.number_of_critical === 'undefined') {
-      core.setFailed(
-        'Failed to get analysis results: invalid response from server'
-      )
-      return
-    }
-
-    core.debug(new Date().toTimeString())
-
-    const severityLevels = [
-      {
-        key: 'critical',
-        count: result.data.number_of_critical,
-        fail: core.getInput('failOnCritical') === 'true'
-      },
-      {
-        key: 'high',
-        count: result.data.number_of_high,
-        fail: core.getInput('failOnHigh') === 'true'
-      },
-      {
-        key: 'medium',
-        count: result.data.number_of_medium,
-        fail: core.getInput('failOnMedium') === 'true'
-      },
-      {
-        key: 'low',
-        count: result.data.number_of_low,
-        fail: core.getInput('failOnLow') === 'true'
-      },
-      {
-        key: 'none',
-        count: result.data.number_of_none,
-        fail: core.getInput('failOnNone') === 'true'
-      }
-    ]
-
-    for (const level of severityLevels) {
-      if (level.count > 0) {
-        const message = `CodeClarity found ${level.count} ${level.key} vulnerabilit${level.count !== 1 ? 'ies' : 'y'}`
-        if (level.fail) {
-          core.setFailed(message)
-        } else {
-          core.warning(message)
-        }
+    // The run fails if either read does, but still reports the other one.
+    for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
+      try {
+        await report(connection, projectId, analysisId, failOn)
+      } catch (error) {
+        fail(error)
       }
     }
-
-    // Set outputs for other workflow steps to use
-    core.setOutput('vulnerabilities', result)
+    reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders)
   } catch (error) {
-    // Fail the workflow run if an error occurs
-    if (error instanceof Error) core.setFailed(error.message)
+    fail(error)
   }
 }
