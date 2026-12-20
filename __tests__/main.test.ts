@@ -285,6 +285,134 @@ describe('main.ts', () => {
     )
   })
 
+  it('reports the other workspaces when one cannot be read', async () => {
+    const workspaces = { body: { data: [] } }
+    stubWorkspaces(
+      { '.': workspaces, 'packages/a': workspaces, 'packages/b': workspaces },
+      {
+        [`${results}/vulnerabilities/stats?workspace=.`]: {
+          body: { data: counts({ ...none, critical: 3 }) }
+        },
+        [`${results}/vulnerabilities/stats?workspace=packages%2Fa`]: {
+          status: 500,
+          body: {}
+        },
+        [`${results}/vulnerabilities/stats?workspace=packages%2Fb`]: {
+          body: { data: counts({ ...none, critical: 1 }) }
+        }
+      }
+    )
+
+    await run(timing)
+
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 4 critical vulnerabilities'],
+      ['The vulnerability counts are incomplete: 1 workspace could not be read']
+    ])
+    expect(core.setFailed.mock.calls).toEqual([
+      ['Could not read the results of workspace packages/a: HTTP 500']
+    ])
+    expect(core.setOutput).toHaveBeenCalledWith('vulnerabilities', {
+      data: counts({ ...none, critical: 4 }),
+      workspaces: {
+        '.': counts({ ...none, critical: 3 }),
+        'packages/b': counts({ ...none, critical: 1 })
+      }
+    })
+  })
+
+  it('sets no output when the workspaces it could read have none', async () => {
+    stubWorkspaces(
+      { '.': { body: { data: [] } }, api: { body: { data: [] } } },
+      {
+        [`${results}/vulnerabilities/stats?workspace=api`]: {
+          status: 500,
+          body: {}
+        }
+      }
+    )
+
+    await run(timing)
+
+    expect(core.setFailed).toHaveBeenCalled()
+    expect(core.setOutput).not.toHaveBeenCalledWith(
+      'vulnerabilities',
+      expect.anything()
+    )
+  })
+
+  it('keeps all the stats of one workspace and adds up only counts', async () => {
+    const stats = {
+      ...counts({ ...none, low: 1 }),
+      number_of_vulnerabilities: 1,
+      number_of_critical_diff: -1,
+      graded_number_of_high: 2,
+      mean_severity: 3.5,
+      hidden_counts: { retired: 1 }
+    }
+    const answer = { body: { data: stats } }
+    stubRun(none, ['completed'], undefined, {
+      [`${results}/vulnerabilities/stats`]: answer
+    })
+
+    await run(timing)
+
+    expect(core.setOutput).toHaveBeenCalledWith('vulnerabilities', {
+      data: stats,
+      workspaces: { '.': counts({ ...none, low: 1 }) }
+    })
+
+    core.setOutput.mockClear()
+    stubWorkspaces(
+      { '.': { body: { data: [] } }, api: { body: { data: [] } } },
+      { [`${results}/vulnerabilities/stats`]: answer }
+    )
+    await run(timing)
+
+    expect(core.setOutput).toHaveBeenCalledWith(
+      'vulnerabilities',
+      expect.objectContaining({
+        data: {
+          ...counts({ ...none, low: 2 }),
+          number_of_vulnerabilities: 2,
+          number_of_critical_diff: -2,
+          graded_number_of_high: 4
+        }
+      })
+    )
+  })
+
+  it('tries the workspaces again after a server error', async () => {
+    stubRun({ ...none, critical: 1 }, ['completed'], undefined, {
+      [`${results}/sbom/workspaces`]: [
+        { status: 502, body: {} },
+        { body: { data: { workspaces: ['.'] } } }
+      ]
+    })
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      ['CodeClarity found 1 critical vulnerability']
+    ])
+  })
+
+  it('fails after five failed reads of the workspaces', async () => {
+    const calls = stubRun(none, ['completed'], undefined, {
+      [`${results}/sbom/workspaces`]: { status: 502, body: {} }
+    })
+
+    await run(timing)
+
+    expect(
+      calls.filter((call) => call.path.endsWith('/sbom/workspaces'))
+    ).toHaveLength(5)
+    expect(core.setFailed.mock.calls).toEqual([
+      ['Could not read the workspaces: HTTP 502']
+    ])
+  })
+
   it('reads an analysis without a root workspace', async () => {
     stubWorkspaces(
       { api: { body: { data: [] } } },

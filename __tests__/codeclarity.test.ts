@@ -352,8 +352,10 @@ describe('codeclarity.ts', () => {
       }
     })
 
-    await expect(getResult(connection, 'p', 'an', ['.'])).rejects.toThrow(
-      'unexpected answer'
-    )
+    const { errors } = await getResult(connection, 'p', 'an', ['.'])
+
+    expect(errors).toEqual([
+      new Error('Could not read the results: unexpected answer')
+    ])
   })
 })

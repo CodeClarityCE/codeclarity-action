@@ -37,9 +37,12 @@ export interface VulnerabilityStats {
 
 /** The vulnerability counts of every workspace, added up, and of each one. */
 export interface VulnerabilityResult {
-  /** The sum over the workspaces: one found in two workspaces counts twice. */
-  data: VulnerabilityStats
-  /** Each workspace's counts, as the API gives them. */
+  /**
+   * The API's stats of a single workspace, or the sum of its counts over
+   * several: a vulnerability found in two workspaces counts twice.
+   */
+  data: VulnerabilityStats & Record<string, unknown>
+  /** Each workspace's severity counts. */
   workspaces: Record<string, VulnerabilityStats>
 }
 
@@ -547,68 +550,112 @@ export async function waitForAnalysis(
 }
 
 /**
- * Reads how many vulnerabilities of each severity an ended analysis found, in
- * every workspace. The API counts each workspace apart, so the counts are added
- * up: a vulnerability found in two workspaces counts twice.
+ * Adds up the API's stats of several workspaces. Means and maximums are left
+ * out, because they cannot be added up.
+ *
+ * @param stats The stats of each workspace.
+ * @returns The sum of every count.
+ */
+function addUp(
+  stats: VulnerabilityResult['data'][]
+): VulnerabilityResult['data'] {
+  const total: Record<string, number> = Object.fromEntries(
+    SEVERITY_COUNTS.map((count) => [count, 0])
+  )
+  for (const [key, value] of stats.flatMap((one) => Object.entries(one))) {
+    if (/^(graded_)?number_of_/.test(key) && typeof value === 'number') {
+      total[key] = (total[key] ?? 0) + value
+    }
+  }
+  return total as unknown as VulnerabilityResult['data']
+}
+
+/**
+ * Reads how many vulnerabilities an ended analysis found in every workspace.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
  * @param workspaces The analysis's workspaces, from getWorkspaces.
- * @returns The counts added up, and each workspace's.
+ * @returns The counts of the workspaces that could be read, and one error per
+ *   workspace that could not.
  */
 export async function getResult(
   connection: Connection,
   projectId: string,
   analysisId: string,
   workspaces: string[]
-): Promise<VulnerabilityResult> {
-  const total = Object.fromEntries(
-    SEVERITY_COUNTS.map((count) => [count, 0])
-  ) as unknown as VulnerabilityStats
+): Promise<{ result: VulnerabilityResult; errors: unknown[] }> {
+  const errors: unknown[] = []
+  const stats: VulnerabilityResult['data'][] = []
   const byWorkspace: Record<string, VulnerabilityStats> = {}
   for (const workspace of workspaces) {
     const action =
       workspaces.length === 1
         ? 'read the results'
         : `read the results of workspace ${printable(workspace)}`
-    const { data } = await call<{ data?: Partial<VulnerabilityStats> }>(
-      connection,
-      action,
-      `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?${new URLSearchParams({ workspace })}`
-    )
-    if (SEVERITY_COUNTS.some((count) => typeof data?.[count] !== 'number')) {
-      throw new Error(`Could not ${action}: unexpected answer`)
+    try {
+      const { data } = await call<{ data?: VulnerabilityResult['data'] }>(
+        connection,
+        action,
+        `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?${new URLSearchParams({ workspace })}`
+      )
+      if (
+        !data ||
+        SEVERITY_COUNTS.some((count) => typeof data[count] !== 'number')
+      ) {
+        throw new Error(`Could not ${action}: unexpected answer`)
+      }
+      stats.push(data)
+      byWorkspace[workspace] = Object.fromEntries(
+        SEVERITY_COUNTS.map((count) => [count, data[count]])
+      ) as unknown as VulnerabilityStats
+    } catch (error) {
+      errors.push(error)
     }
-    const counts = Object.fromEntries(
-      SEVERITY_COUNTS.map((count) => [count, data![count]])
-    ) as unknown as VulnerabilityStats
-    for (const count of SEVERITY_COUNTS) total[count] += counts[count]
-    byWorkspace[workspace] = counts
   }
-  return { data: total, workspaces: byWorkspace }
+  const data =
+    workspaces.length === 1 && stats.length === 1 ? stats[0] : addUp(stats)
+  return { result: { data, workspaces: byWorkspace }, errors }
 }
 
 /**
  * Reads the workspaces of an ended analysis. A nested project with its own lock
- * file has a workspace of its own.
+ * file has a workspace of its own. An unreachable API or a server error is tried
+ * again, because no result can be read without them.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param timing How long to wait between two tries.
  * @returns The workspaces' names.
  */
 export async function getWorkspaces(
   connection: Connection,
   projectId: string,
-  analysisId: string
+  analysisId: string,
+  timing: Timing = DEFAULT_TIMING
 ): Promise<string[]> {
   const action = 'read the workspaces'
-  const { data } = await call<{ data?: { workspaces?: string[] } }>(
-    connection,
-    action,
-    `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`
-  )
+  const read = () =>
+    call<{ data?: { workspaces?: string[] } }>(
+      connection,
+      action,
+      `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`
+    )
+  let answer: Awaited<ReturnType<typeof read>> | undefined
+  let interval = timing.interval
+  for (let failed = 0; !answer; ) {
+    try {
+      answer = await read()
+    } catch (error) {
+      failed++
+      if (refused(error) || failed >= MAX_FAILED_CHECKS) throw error
+      await sleep(interval)
+      interval = Math.min(interval * 2, timing.maxInterval)
+    }
+  }
+  const { data } = answer
   // Without a workspace nothing would be checked, which must not pass.
   if (!Array.isArray(data?.workspaces) || data.workspaces.length === 0) {
     throw new Error(`Could not ${action}: unexpected answer`)

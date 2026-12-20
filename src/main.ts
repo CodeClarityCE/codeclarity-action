@@ -73,7 +73,12 @@ async function reportVulnerabilities(
   workspaces: string[],
   failOn: FailOn
 ): Promise<void> {
-  const result = await getResult(connection, projectId, analysisId, workspaces)
+  const { result, errors } = await getResult(
+    connection,
+    projectId,
+    analysisId,
+    workspaces
+  )
   if (workspaces.length > 1) {
     for (const [workspace, counts] of Object.entries(result.workspaces)) {
       core.info(
@@ -111,8 +116,17 @@ async function reportVulnerabilities(
     }
   }
 
-  // Set outputs for other workflow steps to use
-  core.setOutput('vulnerabilities', result)
+  // Counts of zero mean none, so they need every workspace.
+  if (errors.length === 0 || severityLevels.some((level) => level.count > 0)) {
+    core.setOutput('vulnerabilities', result)
+  }
+  if (errors.length > 0 && errors.length < workspaces.length) {
+    const noun = errors.length === 1 ? 'workspace' : 'workspaces'
+    core.warning(
+      `The vulnerability counts are incomplete: ${errors.length} ${noun} could not be read`
+    )
+  }
+  errors.forEach(fail)
 }
 
 /**
@@ -257,7 +271,12 @@ export async function run(timing?: Timing): Promise<void> {
     // Without the workspaces nothing can be read, which must not pass.
     let workspaces: string[] | undefined
     try {
-      workspaces = await getWorkspaces(connection, projectId, analysisId)
+      workspaces = await getWorkspaces(
+        connection,
+        projectId,
+        analysisId,
+        timing
+      )
     } catch (error) {
       fail(error)
     }

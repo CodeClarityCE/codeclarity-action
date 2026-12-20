@@ -119,12 +119,17 @@ nothing changes with them.
 
 | Output              | Value                                                                                                                              |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `vulnerabilities`   | The vulnerability counts as JSON: `data` added up over the workspaces, and `workspaces` with each one's                            |
+| `vulnerabilities`   | The vulnerability counts as JSON: `data` with the totals, and `workspaces` with the five severity counts of each workspace         |
 | `maliciousPackages` | A JSON list with the `AdvisoryId`, `AffectedDependency`, `AffectedVersion` and `DirectDependency` of each advisory; `[]` when none |
 
-If a workspace cannot be read, the job fails and the log says so.
-`maliciousPackages` then lists only what the other workspaces gave, and is not
-set if that is nothing.
+With one workspace, `data` holds all the stats the API gives. With several, it
+holds the sum of every count (`number_of_*` and `graded_number_of_*`, also those
+ending in `_diff`), without the means, the maximums and the counts of hidden and
+excepted vulnerabilities.
+
+If a workspace cannot be read, the job fails and the log says so. Each output
+then holds only what the other workspaces gave, and is not set if that is
+nothing.
 
 Package names come from outside your repository. Pass the outputs to a script
 through `env`, not with `${{ }}` inside `run`.
@@ -155,6 +160,8 @@ through `env`, not with `${{ }}` inside `run`.
   [Skipped folders](#skipped-folders).
 - The `failOn` inputs accept only `true` or `false`. Any other value is an
   error; it used to mean `false`.
+- The `vulnerabilities` output no longer has a `status_code`, and with several
+  workspaces `data` holds only counts. See [Outputs](#outputs).
 
 ## Development
 
