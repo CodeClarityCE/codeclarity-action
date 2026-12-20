@@ -129,6 +129,41 @@ describe('codeclarity.ts', () => {
     })
   })
 
+  it('gives CodeQL the language it analyzes', async () => {
+    const calls = stubApi({
+      [`POST ${org}/projects/p/analyses`]: { status: 201, body: { id: 'an' } }
+    })
+    const analyzer = {
+      id: 'a',
+      name: 'With CodeQL',
+      steps: [[{ name: 'codeql', config: { language: {} } }]]
+    }
+
+    await startAnalysis(connection, 'p', analyzer, 'main', 'ruby')
+
+    expect(calls[0].body).toMatchObject({
+      config: {
+        codeql: { project: 'org-1/projects/p/main', language: 'ruby' }
+      }
+    })
+  })
+
+  it('refuses to start CodeQL without a language', async () => {
+    const calls = stubApi({})
+    const analyzer = {
+      id: 'a',
+      name: 'With CodeQL',
+      steps: [[{ name: 'codeql', config: { language: {} } }]]
+    }
+
+    await expect(
+      startAnalysis(connection, 'p', analyzer, 'main')
+    ).rejects.toThrow(
+      'The analyzer "With CodeQL" runs CodeQL: set the codeqlLanguage input, such as javascript-typescript'
+    )
+    expect(calls).toHaveLength(0)
+  })
+
   it('explains a token without the analyze scope', async () => {
     stubApi({
       [`POST ${org}/projects/p/analyses`]: {

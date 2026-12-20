@@ -29097,9 +29097,11 @@ async function getAnalyzer(connection, wanted) {
  * @param analyzer The analyzer to run.
  * @param source Where the instance keeps the project's source.
  * @param branch The branch to analyze.
+ * @param codeqlLanguage The language CodeQL analyzes, or '' when none is set.
  * @returns The options by plugin name.
+ * @throws If the analyzer includes CodeQL and no language is set.
  */
-function pluginConfig(analyzer, source, branch) {
+function pluginConfig(analyzer, source, branch, codeqlLanguage) {
     const config = {};
     for (const plugin of analyzer.steps.flat()) {
         if (Object.keys(plugin.config ?? {}).length === 0)
@@ -29111,7 +29113,11 @@ function pluginConfig(analyzer, source, branch) {
             config[plugin.name] = { licensePolicy: [] };
         }
         else if (plugin.name === 'codeql') {
-            config[plugin.name] = { project: source };
+            // Without a language CodeQL's step fails once the analysis has started.
+            if (codeqlLanguage === '') {
+                throw new Error(`The analyzer "${analyzer.name}" runs CodeQL: set the codeqlLanguage input, such as javascript-typescript`);
+            }
+            config[plugin.name] = { project: source, language: codeqlLanguage };
         }
         else if (plugin.name !== 'vuln-finder') {
             // vuln-finder's only option, vulnerability policies, is retired.
@@ -29127,14 +29133,15 @@ function pluginConfig(analyzer, source, branch) {
  * @param projectId The project's id.
  * @param analyzer The analyzer to run.
  * @param branch The branch to analyze.
+ * @param codeqlLanguage The language CodeQL analyzes, or '' when none is set.
  * @returns The analysis's id.
  */
-async function startAnalysis(connection, projectId, analyzer, branch) {
+async function startAnalysis(connection, projectId, analyzer, branch, codeqlLanguage = '') {
     const source = `${connection.organizationId}/projects/${projectId}/${branch}`;
     const answer = await call(connection, 'start the analysis', `/projects/${projectId}/analyses`, {
         analyzer_id: analyzer.id,
         branch,
-        config: pluginConfig(analyzer, source, branch)
+        config: pluginConfig(analyzer, source, branch, codeqlLanguage)
     });
     if (!answer.id) {
         throw new Error('Could not start the analysis: no analysis ID returned');
@@ -29531,7 +29538,7 @@ async function run(timing) {
         assertBranchFits(branch);
         const projectId = await getProject(connection, getInput('serverUrl'), projectName);
         const analyzer = await getAnalyzer(connection, getInput('analyzerName'));
-        const analysisId = await startAnalysis(connection, projectId, analyzer, branch);
+        const analysisId = await startAnalysis(connection, projectId, analyzer, branch, getInput('codeqlLanguage'));
         info(`Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`);
         const { notApplied, skippedFolders } = await waitForAnalysis(connection, projectId, analysisId, timing);
         if (notApplied) {

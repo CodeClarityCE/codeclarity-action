@@ -68,6 +68,13 @@ inputs:
     required: false
     default: 'false'
 
+  codeqlLanguage:
+    description:
+      The language CodeQL analyzes, such as javascript-typescript. Needed when
+      the analyzer includes CodeQL
+    required: false
+    default: ''
+
 # Define your outputs here.
 outputs:
   vulnerabilities:

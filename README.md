@@ -115,6 +115,20 @@ then only warn, and the `failOn` inputs still apply to what was found.
 Instances older than this report do not say which folders were skipped, so
 nothing changes with them.
 
+### CodeQL
+
+An analyzer that includes CodeQL needs the language it analyzes, such as
+`javascript-typescript`:
+
+```yaml
+with:
+  analyzerName: With CodeQL
+  codeqlLanguage: javascript-typescript
+```
+
+Without it, the action stops before starting the analysis. The CodeQL step names
+the languages it accepts when it refuses one.
+
 ### Outputs
 
 | Output              | Value                                                                                                                              |

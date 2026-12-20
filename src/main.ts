@@ -224,7 +224,8 @@ export async function run(timing?: Timing): Promise<void> {
       connection,
       projectId,
       analyzer,
-      branch
+      branch,
+      core.getInput('codeqlLanguage')
     )
     core.info(
       `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`

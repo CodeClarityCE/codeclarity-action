@@ -249,12 +249,15 @@ export async function getAnalyzer(
  * @param analyzer The analyzer to run.
  * @param source Where the instance keeps the project's source.
  * @param branch The branch to analyze.
+ * @param codeqlLanguage The language CodeQL analyzes, or '' when none is set.
  * @returns The options by plugin name.
+ * @throws If the analyzer includes CodeQL and no language is set.
  */
 function pluginConfig(
   analyzer: Analyzer,
   source: string,
-  branch: string
+  branch: string,
+  codeqlLanguage: string
 ): Record<string, Record<string, unknown>> {
   const config: Record<string, Record<string, unknown>> = {}
   for (const plugin of analyzer.steps.flat()) {
@@ -264,7 +267,13 @@ function pluginConfig(
     } else if (plugin.name === 'license-finder') {
       config[plugin.name] = { licensePolicy: [] }
     } else if (plugin.name === 'codeql') {
-      config[plugin.name] = { project: source }
+      // Without a language CodeQL's step fails once the analysis has started.
+      if (codeqlLanguage === '') {
+        throw new Error(
+          `The analyzer "${analyzer.name}" runs CodeQL: set the codeqlLanguage input, such as javascript-typescript`
+        )
+      }
+      config[plugin.name] = { project: source, language: codeqlLanguage }
     } else if (plugin.name !== 'vuln-finder') {
       // vuln-finder's only option, vulnerability policies, is retired.
       config[plugin.name] = {}
@@ -280,13 +289,15 @@ function pluginConfig(
  * @param projectId The project's id.
  * @param analyzer The analyzer to run.
  * @param branch The branch to analyze.
+ * @param codeqlLanguage The language CodeQL analyzes, or '' when none is set.
  * @returns The analysis's id.
  */
 export async function startAnalysis(
   connection: Connection,
   projectId: string,
   analyzer: Analyzer,
-  branch: string
+  branch: string,
+  codeqlLanguage = ''
 ): Promise<string> {
   const source = `${connection.organizationId}/projects/${projectId}/${branch}`
   const answer = await call<{ id?: string }>(
@@ -296,7 +307,7 @@ export async function startAnalysis(
     {
       analyzer_id: analyzer.id,
       branch,
-      config: pluginConfig(analyzer, source, branch)
+      config: pluginConfig(analyzer, source, branch, codeqlLanguage)
     }
   )
   if (!answer.id) {
