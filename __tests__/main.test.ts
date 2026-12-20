@@ -21,6 +21,12 @@ const timing = {
 }
 const none = { critical: 0, high: 0, medium: 0, low: 0, none: 0 }
 
+/** The API's stats fields for these counts. */
+const counts = (values: typeof none) =>
+  Object.fromEntries(
+    Object.entries(values).map(([key, n]) => [`number_of_${key}`, n])
+  )
+
 let inputs: Record<string, string>
 
 /** One advisory, as the API answers it. */
@@ -177,8 +183,8 @@ describe('main.ts', () => {
       `POST ${org}/projects/p/analyses`,
       `GET ${org}/projects/p/analyses/an`,
       `GET ${org}/projects/p/analyses/an`,
-      `GET ${org}/projects/p/analysis/an/vulnerabilities/stats?workspace=.`,
       `${results}/sbom/workspaces`,
+      `GET ${org}/projects/p/analysis/an/vulnerabilities/stats?workspace=.`,
       `GET ${org}/projects/p/analysis/an/vulnerabilities/malicious-packages?workspace=.`
     ])
   })
@@ -225,7 +231,7 @@ describe('main.ts', () => {
       [expect.stringContaining('HTTP 401')]
     ])
     expect(core.setFailed).toHaveBeenCalledWith(
-      expect.stringContaining('Could not read the results: HTTP 401')
+      expect.stringContaining('Could not read the workspaces: HTTP 401')
     )
   })
 
@@ -237,13 +243,61 @@ describe('main.ts', () => {
     expect(core.setFailed).not.toHaveBeenCalled()
     expect(core.warning).not.toHaveBeenCalled()
     expect(core.setSecret).toHaveBeenCalledWith('test-token')
+    expect(core.setOutput).toHaveBeenCalledWith('vulnerabilities', {
+      data: { ...counts(none) },
+      workspaces: { '.': { ...counts(none) } }
+    })
+  })
+
+  it('adds up the counts of every workspace', async () => {
+    stubWorkspaces(
+      {
+        '.': { body: { data: [] } },
+        'packages/web': { body: { data: [] } }
+      },
+      {
+        [`${results}/vulnerabilities/stats?workspace=.`]: {
+          body: { data: counts({ ...none, critical: 1, high: 2 }) }
+        },
+        [`${results}/vulnerabilities/stats?workspace=packages%2Fweb`]: {
+          body: { data: counts({ ...none, critical: 1, low: 3 }) }
+        }
+      }
+    )
+    inputs.failOnCritical = 'true'
+
+    await run(timing)
+
+    expect(core.setFailed.mock.calls).toEqual([
+      ['CodeClarity found 2 critical vulnerabilities']
+    ])
+    expect(core.info).toHaveBeenCalledWith(
+      'Workspace .: 1 critical, 2 high, 0 medium, 0 low, 0 info'
+    )
+    expect(core.info).toHaveBeenCalledWith(
+      'Workspace packages/web: 1 critical, 0 high, 0 medium, 3 low, 0 info'
+    )
     expect(core.setOutput).toHaveBeenCalledWith(
       'vulnerabilities',
       expect.objectContaining({
-        status_code: 200,
-        data: expect.objectContaining({ number_of_critical: 0 })
+        data: counts({ ...none, critical: 2, high: 2, low: 3 })
       })
     )
+  })
+
+  it('reads an analysis without a root workspace', async () => {
+    stubWorkspaces(
+      { api: { body: { data: [] } } },
+      {
+        [`${results}/vulnerabilities/stats?workspace=api`]: {
+          body: { data: counts(none) }
+        }
+      }
+    )
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
   })
 
   it.each([

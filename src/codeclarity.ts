@@ -35,10 +35,21 @@ export interface VulnerabilityStats {
   number_of_none: number
 }
 
-export interface VulnerabilityResponse {
+/** The vulnerability counts of every workspace, added up, and of each one. */
+export interface VulnerabilityResult {
+  /** The sum over the workspaces: one found in two workspaces counts twice. */
   data: VulnerabilityStats
-  status_code: number
+  /** Each workspace's counts, as the API gives them. */
+  workspaces: Record<string, VulnerabilityStats>
 }
+
+const SEVERITY_COUNTS = [
+  'number_of_critical',
+  'number_of_high',
+  'number_of_medium',
+  'number_of_low',
+  'number_of_none'
+] as const
 
 /** A package version known to be malicious, under the API's field names. */
 export interface MaliciousPackage {
@@ -536,27 +547,46 @@ export async function waitForAnalysis(
 }
 
 /**
- * Reads how many vulnerabilities of each severity an ended analysis found.
+ * Reads how many vulnerabilities of each severity an ended analysis found, in
+ * every workspace. The API counts each workspace apart, so the counts are added
+ * up: a vulnerability found in two workspaces counts twice.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
- * @returns The API's answer.
+ * @param workspaces The analysis's workspaces, from getWorkspaces.
+ * @returns The counts added up, and each workspace's.
  */
 export async function getResult(
   connection: Connection,
   projectId: string,
-  analysisId: string
-): Promise<VulnerabilityResponse> {
-  const result = await call<VulnerabilityResponse>(
-    connection,
-    'read the results',
-    `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?workspace=.`
-  )
-  if (typeof result.data?.number_of_critical !== 'number') {
-    throw new Error('Could not read the results: unexpected answer')
+  analysisId: string,
+  workspaces: string[]
+): Promise<VulnerabilityResult> {
+  const total = Object.fromEntries(
+    SEVERITY_COUNTS.map((count) => [count, 0])
+  ) as unknown as VulnerabilityStats
+  const byWorkspace: Record<string, VulnerabilityStats> = {}
+  for (const workspace of workspaces) {
+    const action =
+      workspaces.length === 1
+        ? 'read the results'
+        : `read the results of workspace ${printable(workspace)}`
+    const { data } = await call<{ data?: Partial<VulnerabilityStats> }>(
+      connection,
+      action,
+      `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?${new URLSearchParams({ workspace })}`
+    )
+    if (SEVERITY_COUNTS.some((count) => typeof data?.[count] !== 'number')) {
+      throw new Error(`Could not ${action}: unexpected answer`)
+    }
+    const counts = Object.fromEntries(
+      SEVERITY_COUNTS.map((count) => [count, data![count]])
+    ) as unknown as VulnerabilityStats
+    for (const count of SEVERITY_COUNTS) total[count] += counts[count]
+    byWorkspace[workspace] = counts
   }
-  return result
+  return { data: total, workspaces: byWorkspace }
 }
 
 /**
@@ -568,7 +598,7 @@ export async function getResult(
  * @param analysisId The analysis's id.
  * @returns The workspaces' names.
  */
-async function getWorkspaces(
+export async function getWorkspaces(
   connection: Connection,
   projectId: string,
   analysisId: string
@@ -593,6 +623,7 @@ async function getWorkspaces(
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param workspaces The analysis's workspaces, from getWorkspaces.
  * @returns One entry per advisory and package version, without the advisory's
  *   long description, direct if it is direct in any workspace; and one error per
  *   workspace that could not be read.
@@ -600,11 +631,11 @@ async function getWorkspaces(
 export async function getMaliciousPackages(
   connection: Connection,
   projectId: string,
-  analysisId: string
+  analysisId: string,
+  workspaces: string[]
 ): Promise<{ advisories: MaliciousPackage[]; errors: unknown[] }> {
   const errors: unknown[] = []
   const found = new Map<string, MaliciousPackage>()
-  const workspaces = await getWorkspaces(connection, projectId, analysisId)
   for (const workspace of workspaces) {
     const action = `read the malicious packages of workspace ${printable(workspace)}`
     try {

@@ -119,7 +119,7 @@ nothing changes with them.
 
 | Output              | Value                                                                                                                              |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `vulnerabilities`   | The vulnerability counts, as JSON                                                                                                  |
+| `vulnerabilities`   | The vulnerability counts as JSON: `data` added up over the workspaces, and `workspaces` with each one's                            |
 | `maliciousPackages` | A JSON list with the `AdvisoryId`, `AffectedDependency`, `AffectedVersion` and `DirectDependency` of each advisory; `[]` when none |
 
 If a workspace cannot be read, the job fails and the log says so.
@@ -134,10 +134,9 @@ through `env`, not with `${{ }}` inside `run`.
 - A branch name can have at most 25 characters, because the API stores no more.
 - GitHub gives no secrets to pull requests from forks, so the action fails
   there. Skip it for them, and do not switch to `pull_request_target`.
-- The severities count only the root workspace. Vulnerabilities in a nested
-  project with its own `composer.lock` are not counted, and the job fails if the
-  analysis has no root workspace. Malicious packages are read from every
-  workspace.
+- The severities are counted in every workspace, such as a nested project with
+  its own lock file, and added up: a vulnerability found in two workspaces
+  counts twice. The log gives each workspace's counts when there are several.
 - If several members imported the repository, the action uses the oldest
   project.
 

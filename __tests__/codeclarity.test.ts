@@ -352,7 +352,7 @@ describe('codeclarity.ts', () => {
       }
     })
 
-    await expect(getResult(connection, 'p', 'an')).rejects.toThrow(
+    await expect(getResult(connection, 'p', 'an', ['.'])).rejects.toThrow(
       'unexpected answer'
     )
   })
