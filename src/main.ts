@@ -5,6 +5,7 @@ import {
   getMaliciousPackages,
   getProject,
   getResult,
+  getWorkspaces,
   printable,
   startAnalysis,
   waitForAnalysis,
@@ -62,15 +63,29 @@ function fail(error: unknown): void {
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
  */
 async function reportVulnerabilities(
   connection: Connection,
   projectId: string,
   analysisId: string,
+  workspaces: string[],
   failOn: FailOn
 ): Promise<void> {
-  const result = await getResult(connection, projectId, analysisId)
+  const { result, errors } = await getResult(
+    connection,
+    projectId,
+    analysisId,
+    workspaces
+  )
+  if (workspaces.length > 1) {
+    for (const [workspace, counts] of Object.entries(result.workspaces)) {
+      core.info(
+        `Workspace ${printable(workspace)}: ${counts.number_of_critical} critical, ${counts.number_of_high} high, ${counts.number_of_medium} medium, ${counts.number_of_low} low, ${counts.number_of_none} info`
+      )
+    }
+  }
 
   const severityLevels = [
     {
@@ -101,8 +116,17 @@ async function reportVulnerabilities(
     }
   }
 
-  // Set outputs for other workflow steps to use
-  core.setOutput('vulnerabilities', result)
+  // Counts of zero mean none, so they need every workspace.
+  if (errors.length === 0 || severityLevels.some((level) => level.count > 0)) {
+    core.setOutput('vulnerabilities', result)
+  }
+  if (errors.length > 0 && errors.length < workspaces.length) {
+    const noun = errors.length === 1 ? 'workspace' : 'workspaces'
+    core.warning(
+      `The vulnerability counts are incomplete: ${errors.length} ${noun} could not be read`
+    )
+  }
+  errors.forEach(fail)
 }
 
 /**
@@ -111,18 +135,21 @@ async function reportVulnerabilities(
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
  */
 async function reportMaliciousPackages(
   connection: Connection,
   projectId: string,
   analysisId: string,
+  workspaces: string[],
   failOn: FailOn
 ): Promise<void> {
   const { advisories, errors } = await getMaliciousPackages(
     connection,
     projectId,
-    analysisId
+    analysisId,
+    workspaces
   )
   // An empty output means none, so it needs every workspace.
   if (advisories.length > 0 || errors.length === 0) {
@@ -241,12 +268,26 @@ export async function run(timing?: Timing): Promise<void> {
       )
     }
 
+    // Without the workspaces nothing can be read, which must not pass.
+    let workspaces: string[] | undefined
+    try {
+      workspaces = await getWorkspaces(
+        connection,
+        projectId,
+        analysisId,
+        timing
+      )
+    } catch (error) {
+      fail(error)
+    }
     // The run fails if either read does, but still reports the other one.
-    for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
-      try {
-        await report(connection, projectId, analysisId, failOn)
-      } catch (error) {
-        fail(error)
+    if (workspaces) {
+      for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
+        try {
+          await report(connection, projectId, analysisId, workspaces, failOn)
+        } catch (error) {
+          fail(error)
+        }
       }
     }
     reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders)

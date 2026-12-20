@@ -28936,6 +28936,13 @@ function info(message) {
     process.stdout.write(message + os.EOL);
 }
 
+const SEVERITY_COUNTS = [
+    'number_of_critical',
+    'number_of_high',
+    'number_of_medium',
+    'number_of_low',
+    'number_of_none'
+];
 /** The longest branch name the API stores. */
 const MAX_BRANCH_LENGTH = 25;
 /** An error answer of the API. */
@@ -29291,32 +29298,84 @@ async function waitForAnalysis(connection, projectId, analysisId, timing = DEFAU
     return { notApplied, skippedFolders };
 }
 /**
- * Reads how many vulnerabilities of each severity an ended analysis found.
+ * Adds up the API's stats of several workspaces. Means and maximums are left
+ * out, because they cannot be added up.
+ *
+ * @param stats The stats of each workspace.
+ * @returns The sum of every count.
+ */
+function addUp(stats) {
+    const total = Object.fromEntries(SEVERITY_COUNTS.map((count) => [count, 0]));
+    for (const [key, value] of stats.flatMap((one) => Object.entries(one))) {
+        if (/^(graded_)?number_of_/.test(key) && typeof value === 'number') {
+            total[key] = (total[key] ?? 0) + value;
+        }
+    }
+    return total;
+}
+/**
+ * Reads how many vulnerabilities an ended analysis found in every workspace.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
- * @returns The API's answer.
+ * @param workspaces The analysis's workspaces, from getWorkspaces.
+ * @returns The counts of the workspaces that could be read, and one error per
+ *   workspace that could not.
  */
-async function getResult(connection, projectId, analysisId) {
-    const result = await call(connection, 'read the results', `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?workspace=.`);
-    if (typeof result.data?.number_of_critical !== 'number') {
-        throw new Error('Could not read the results: unexpected answer');
+async function getResult(connection, projectId, analysisId, workspaces) {
+    const errors = [];
+    const stats = [];
+    const byWorkspace = {};
+    for (const workspace of workspaces) {
+        const action = workspaces.length === 1
+            ? 'read the results'
+            : `read the results of workspace ${printable(workspace)}`;
+        try {
+            const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/vulnerabilities/stats?${new URLSearchParams({ workspace })}`);
+            if (!data ||
+                SEVERITY_COUNTS.some((count) => typeof data[count] !== 'number')) {
+                throw new Error(`Could not ${action}: unexpected answer`);
+            }
+            stats.push(data);
+            byWorkspace[workspace] = Object.fromEntries(SEVERITY_COUNTS.map((count) => [count, data[count]]));
+        }
+        catch (error) {
+            errors.push(error);
+        }
     }
-    return result;
+    const data = workspaces.length === 1 && stats.length === 1 ? stats[0] : addUp(stats);
+    return { result: { data, workspaces: byWorkspace }, errors };
 }
 /**
  * Reads the workspaces of an ended analysis. A nested project with its own lock
- * file has a workspace of its own.
+ * file has a workspace of its own. An unreachable API or a server error is tried
+ * again, because no result can be read without them.
  *
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param timing How long to wait between two tries.
  * @returns The workspaces' names.
  */
-async function getWorkspaces(connection, projectId, analysisId) {
+async function getWorkspaces(connection, projectId, analysisId, timing = DEFAULT_TIMING) {
     const action = 'read the workspaces';
-    const { data } = await call(connection, action, `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`);
+    const read = () => call(connection, action, `/projects/${projectId}/analysis/${analysisId}/sbom/workspaces`);
+    let answer;
+    let interval = timing.interval;
+    for (let failed = 0; !answer;) {
+        try {
+            answer = await read();
+        }
+        catch (error) {
+            failed++;
+            if (refused(error) || failed >= MAX_FAILED_CHECKS)
+                throw error;
+            await sleep(interval);
+            interval = Math.min(interval * 2, timing.maxInterval);
+        }
+    }
+    const { data } = answer;
     // Without a workspace nothing would be checked, which must not pass.
     if (!Array.isArray(data?.workspaces) || data.workspaces.length === 0) {
         throw new Error(`Could not ${action}: unexpected answer`);
@@ -29330,14 +29389,14 @@ async function getWorkspaces(connection, projectId, analysisId) {
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param workspaces The analysis's workspaces, from getWorkspaces.
  * @returns One entry per advisory and package version, without the advisory's
  *   long description, direct if it is direct in any workspace; and one error per
  *   workspace that could not be read.
  */
-async function getMaliciousPackages(connection, projectId, analysisId) {
+async function getMaliciousPackages(connection, projectId, analysisId, workspaces) {
     const errors = [];
     const found = new Map();
-    const workspaces = await getWorkspaces(connection, projectId, analysisId);
     for (const workspace of workspaces) {
         const action = `read the malicious packages of workspace ${printable(workspace)}`;
         try {
@@ -29407,10 +29466,16 @@ function fail(error) {
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
  */
-async function reportVulnerabilities(connection, projectId, analysisId, failOn) {
-    const result = await getResult(connection, projectId, analysisId);
+async function reportVulnerabilities(connection, projectId, analysisId, workspaces, failOn) {
+    const { result, errors } = await getResult(connection, projectId, analysisId, workspaces);
+    if (workspaces.length > 1) {
+        for (const [workspace, counts] of Object.entries(result.workspaces)) {
+            info(`Workspace ${printable(workspace)}: ${counts.number_of_critical} critical, ${counts.number_of_high} high, ${counts.number_of_medium} medium, ${counts.number_of_low} low, ${counts.number_of_none} info`);
+        }
+    }
     const severityLevels = [
         {
             key: 'critical',
@@ -29439,8 +29504,15 @@ async function reportVulnerabilities(connection, projectId, analysisId, failOn) 
             }
         }
     }
-    // Set outputs for other workflow steps to use
-    setOutput('vulnerabilities', result);
+    // Counts of zero mean none, so they need every workspace.
+    if (errors.length === 0 || severityLevels.some((level) => level.count > 0)) {
+        setOutput('vulnerabilities', result);
+    }
+    if (errors.length > 0 && errors.length < workspaces.length) {
+        const noun = errors.length === 1 ? 'workspace' : 'workspaces';
+        warning(`The vulnerability counts are incomplete: ${errors.length} ${noun} could not be read`);
+    }
+    errors.forEach(fail);
 }
 /**
  * Names the known malicious packages of an ended analysis and sets their output.
@@ -29448,10 +29520,11 @@ async function reportVulnerabilities(connection, projectId, analysisId, failOn) 
  * @param connection The instance, organization and token.
  * @param projectId The project's id.
  * @param analysisId The analysis's id.
+ * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
  */
-async function reportMaliciousPackages(connection, projectId, analysisId, failOn) {
-    const { advisories, errors } = await getMaliciousPackages(connection, projectId, analysisId);
+async function reportMaliciousPackages(connection, projectId, analysisId, workspaces, failOn) {
+    const { advisories, errors } = await getMaliciousPackages(connection, projectId, analysisId, workspaces);
     // An empty output means none, so it needs every workspace.
     if (advisories.length > 0 || errors.length === 0) {
         setOutput('maliciousPackages', advisories);
@@ -29537,13 +29610,23 @@ async function run(timing) {
         if (notApplied) {
             warning(`${notApplied}. Excepted vulnerabilities may still be counted`);
         }
+        // Without the workspaces nothing can be read, which must not pass.
+        let workspaces;
+        try {
+            workspaces = await getWorkspaces(connection, projectId, analysisId, timing);
+        }
+        catch (error) {
+            fail(error);
+        }
         // The run fails if either read does, but still reports the other one.
-        for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
-            try {
-                await report(connection, projectId, analysisId, failOn);
-            }
-            catch (error) {
-                fail(error);
+        if (workspaces) {
+            for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
+                try {
+                    await report(connection, projectId, analysisId, workspaces, failOn);
+                }
+                catch (error) {
+                    fail(error);
+                }
             }
         }
         reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders);
