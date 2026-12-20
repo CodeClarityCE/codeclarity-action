@@ -135,8 +135,8 @@ through `env`, not with `${{ }}` inside `run`.
 - GitHub gives no secrets to pull requests from forks, so the action fails
   there. Skip it for them, and do not switch to `pull_request_target`.
 - The severities are counted in every workspace, such as a nested project with
-  its own lock file, and added up: a vulnerability found in two workspaces
-  counts twice. The log gives each workspace's counts when there are several.
+  its own lockfile, and added up: a vulnerability found in two workspaces counts
+  twice. The log gives each workspace's counts when there are several.
 - If several members imported the repository, the action uses the oldest
   project.
 
