@@ -178,8 +178,8 @@ describe('main.ts', () => {
     await run(timing)
 
     expect(calls.map((call) => `${call.method} ${call.path}`)).toEqual([
-      `GET ${org}/projects?page=0&entries_per_page=100`,
       `GET ${org}/analyzers?page=0&entries_per_page=100`,
+      `GET ${org}/projects?page=0&entries_per_page=100`,
       `POST ${org}/projects/p/analyses`,
       `GET ${org}/projects/p/analyses/an`,
       `GET ${org}/projects/p/analyses/an`,
@@ -864,6 +864,50 @@ describe('main.ts', () => {
     expect(readFileSync('action.yml', 'utf8')).toMatch(
       /^ {2}allowSkippedFolders:\n(?: {4}.*\n)* {4}default: 'false'$/m
     )
+  })
+
+  describe('with an analyzer that includes CodeQL', () => {
+    const withCodeQL = {
+      [`GET ${org}/analyzers`]: {
+        body: {
+          data: [
+            {
+              id: 'a',
+              name: 'Default Analyzer',
+              steps: [[{ name: 'codeql', config: { language: {} } }]]
+            }
+          ],
+          total_pages: 1
+        }
+      }
+    }
+
+    it('refuses to start without codeqlLanguage', async () => {
+      const calls = stubRun(none, ['completed'], undefined, withCodeQL)
+
+      await run(timing)
+
+      expect(core.setFailed).toHaveBeenCalledWith(
+        expect.stringContaining(
+          'the analyzer "Default Analyzer" runs CodeQL: set the codeqlLanguage input'
+        )
+      )
+      // Only the analyzers were read: no project was looked up or created, nothing started.
+      expect(calls.length).toBeGreaterThan(0)
+      expect(calls.every((call) => call.path.includes('/analyzers'))).toBe(true)
+    })
+
+    it('sends codeqlLanguage to CodeQL', async () => {
+      const calls = stubRun(none, ['completed'], undefined, withCodeQL)
+      inputs.codeqlLanguage = 'javascript-typescript'
+
+      await run(timing)
+
+      const start = calls.find((call) => call.method === 'POST')
+      expect(start?.body).toMatchObject({
+        config: { codeql: { language: 'javascript-typescript' } }
+      })
+    })
   })
 
   it('fails without results when the analysis fails', async () => {

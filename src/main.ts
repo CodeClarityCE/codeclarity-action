@@ -1,6 +1,7 @@
 import * as core from '@actions/core'
 import {
   assertBranchFits,
+  assertCodeQLLanguage,
   getAnalyzer,
   getMaliciousPackages,
   getProject,
@@ -236,22 +237,26 @@ export async function run(timing?: Timing): Promise<void> {
       malicious: core.getBooleanInput('failOnMalicious')
     }
     const allowSkippedFolders = core.getBooleanInput('allowSkippedFolders')
+    const codeqlLanguage = core.getInput('codeqlLanguage')
     assertBranchFits(branch)
 
+    // The analyzer first, so one that cannot run fails before the project is looked up.
+    const analyzer = await getAnalyzer(
+      connection,
+      core.getInput('analyzerName')
+    )
+    assertCodeQLLanguage(analyzer, codeqlLanguage)
     const projectId = await getProject(
       connection,
       core.getInput('serverUrl'),
       projectName
     )
-    const analyzer = await getAnalyzer(
-      connection,
-      core.getInput('analyzerName')
-    )
     const analysisId = await startAnalysis(
       connection,
       projectId,
       analyzer,
-      branch
+      branch,
+      codeqlLanguage
     )
     core.info(
       `Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`
