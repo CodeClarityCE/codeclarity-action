@@ -91,6 +91,10 @@ accept one, and it accepts all of them.
 The analyzer needs the vulnerability finder: without its results, or if they
 cannot be read, the job fails whatever the inputs say.
 
+An analyzer that includes CodeQL needs `codeqlLanguage`, the language CodeQL
+analyzes, such as `javascript-typescript`. Without it the job fails before it
+starts an analysis.
+
 | Variable            | Value                                                             |
 | ------------------- | ----------------------------------------------------------------- |
 | `CODECLARITY_URL`   | The instance's API, such as `https://codeclarity.example.com/api` |

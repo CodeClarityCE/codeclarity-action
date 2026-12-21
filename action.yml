@@ -29,6 +29,13 @@ inputs:
     required: true
     default: 'JavaScript Analyzer'
 
+  codeqlLanguage:
+    description:
+      The language CodeQL analyzes, such as javascript-typescript. Required when
+      the analyzer includes CodeQL
+    required: false
+    default: ''
+
   failOnCritical:
     description: Fail the action if critical vulnerabilities are found
     required: false

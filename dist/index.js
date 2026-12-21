@@ -29099,14 +29099,29 @@ async function getAnalyzer(connection, wanted) {
     return analyzer;
 }
 /**
+ * Refuses an analyzer that includes CodeQL when no language is given: its step would fail.
+ *
+ * @param analyzer The analyzer to run.
+ * @param codeqlLanguage The codeqlLanguage input.
+ */
+function assertCodeQLLanguage(analyzer, codeqlLanguage) {
+    const runsCodeQL = analyzer.steps
+        .flat()
+        .some((plugin) => plugin.name === 'codeql');
+    if (runsCodeQL && !codeqlLanguage) {
+        throw new Error(`the analyzer "${analyzer.name}" runs CodeQL: set the codeqlLanguage input, such as javascript-typescript`);
+    }
+}
+/**
  * Configures each plugin that takes options, as the codeclarity CLI does.
  *
  * @param analyzer The analyzer to run.
  * @param source Where the instance keeps the project's source.
  * @param branch The branch to analyze.
+ * @param codeqlLanguage The language CodeQL analyzes.
  * @returns The options by plugin name.
  */
-function pluginConfig(analyzer, source, branch) {
+function pluginConfig(analyzer, source, branch, codeqlLanguage) {
     const config = {};
     for (const plugin of analyzer.steps.flat()) {
         if (Object.keys(plugin.config ?? {}).length === 0)
@@ -29118,7 +29133,7 @@ function pluginConfig(analyzer, source, branch) {
             config[plugin.name] = { licensePolicy: [] };
         }
         else if (plugin.name === 'codeql') {
-            config[plugin.name] = { project: source };
+            config[plugin.name] = { project: source, language: codeqlLanguage };
         }
         else if (plugin.name !== 'vuln-finder') {
             // vuln-finder's only option, vulnerability policies, is retired.
@@ -29134,14 +29149,15 @@ function pluginConfig(analyzer, source, branch) {
  * @param projectId The project's id.
  * @param analyzer The analyzer to run.
  * @param branch The branch to analyze.
+ * @param codeqlLanguage The language CodeQL analyzes, for an analyzer that includes it.
  * @returns The analysis's id.
  */
-async function startAnalysis(connection, projectId, analyzer, branch) {
+async function startAnalysis(connection, projectId, analyzer, branch, codeqlLanguage = '') {
     const source = `${connection.organizationId}/projects/${projectId}/${branch}`;
     const answer = await call(connection, 'start the analysis', `/projects/${projectId}/analyses`, {
         analyzer_id: analyzer.id,
         branch,
-        config: pluginConfig(analyzer, source, branch)
+        config: pluginConfig(analyzer, source, branch, codeqlLanguage)
     });
     if (!answer.id) {
         throw new Error('Could not start the analysis: no analysis ID returned');
@@ -29601,10 +29617,13 @@ async function run(timing) {
             malicious: getBooleanInput('failOnMalicious')
         };
         const allowSkippedFolders = getBooleanInput('allowSkippedFolders');
+        const codeqlLanguage = getInput('codeqlLanguage');
         assertBranchFits(branch);
-        const projectId = await getProject(connection, getInput('serverUrl'), projectName);
+        // The analyzer first, so one that cannot run fails before the project is looked up.
         const analyzer = await getAnalyzer(connection, getInput('analyzerName'));
-        const analysisId = await startAnalysis(connection, projectId, analyzer, branch);
+        assertCodeQLLanguage(analyzer, codeqlLanguage);
+        const projectId = await getProject(connection, getInput('serverUrl'), projectName);
+        const analysisId = await startAnalysis(connection, projectId, analyzer, branch, codeqlLanguage);
         info(`Started analysis ${analysisId} of ${projectName} (project ${projectId}, branch ${branch}) with ${analyzer.name}`);
         const { notApplied, skippedFolders } = await waitForAnalysis(connection, projectId, analysisId, timing);
         if (notApplied) {
