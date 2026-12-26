@@ -92,6 +92,21 @@ export function printable(text: string): string {
   return String(text).replace(/[^\w.,@/~+:!*'() -]/g, '?')
 }
 
+/** How many characters of a folder's name or reason are shown. */
+const MAX_SHOWN_LENGTH = 200
+
+/**
+ * Makes a skipped folder's name or reason safe to log, and cuts a long one.
+ *
+ * @param text The name or the reason.
+ * @returns The printable text.
+ */
+export function shortened(text: string): string {
+  return text.length > MAX_SHOWN_LENGTH
+    ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
+    : printable(text)
+}
+
 /**
  * Calls a route of the organization and returns its JSON answer.
  *

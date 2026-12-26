@@ -8,12 +8,14 @@ import {
   getResult,
   getWorkspaces,
   printable,
+  shortened,
   startAnalysis,
   waitForAnalysis,
   type Connection,
   type SkippedFolder,
   type Timing
 } from './codeclarity.js'
+import { summaryMarkdown, type Findings } from './summary.js'
 
 /**
  * Reads the instance, organization and token from the environment, under the
@@ -46,9 +48,6 @@ type FailOn = Record<
 /** How many skipped folders the log lists. */
 const MAX_SKIPPED_SHOWN = 20
 
-/** How many characters of a folder's name or reason the log shows. */
-const MAX_SHOWN_LENGTH = 200
-
 /**
  * Fails the run with an error's message.
  *
@@ -66,6 +65,7 @@ function fail(error: unknown): void {
  * @param analysisId The analysis's id.
  * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
+ * @returns What it read, for the job summary.
  */
 async function reportVulnerabilities(
   connection: Connection,
@@ -73,7 +73,7 @@ async function reportVulnerabilities(
   analysisId: string,
   workspaces: string[],
   failOn: FailOn
-): Promise<void> {
+): Promise<Partial<Findings>> {
   const { result, errors } = await getResult(
     connection,
     projectId,
@@ -128,6 +128,7 @@ async function reportVulnerabilities(
     )
   }
   errors.forEach(fail)
+  return { vulnerabilities: { result, unread: errors.length } }
 }
 
 /**
@@ -138,6 +139,7 @@ async function reportVulnerabilities(
  * @param analysisId The analysis's id.
  * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
+ * @returns What it read, for the job summary.
  */
 async function reportMaliciousPackages(
   connection: Connection,
@@ -145,7 +147,7 @@ async function reportMaliciousPackages(
   analysisId: string,
   workspaces: string[],
   failOn: FailOn
-): Promise<void> {
+): Promise<Partial<Findings>> {
   const { advisories, errors } = await getMaliciousPackages(
     connection,
     projectId,
@@ -181,6 +183,7 @@ async function reportMaliciousPackages(
     )
     errors.forEach(fail)
   }
+  return { malicious: { advisories, unread: errors.length } }
 }
 
 /**
@@ -196,12 +199,8 @@ function reportSkippedFolders(
   allowed: boolean
 ): void {
   if (folders.length === 0) return
-  const shown = (text: string): string =>
-    text.length > MAX_SHOWN_LENGTH
-      ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
-      : printable(text)
   for (const { path, reason } of folders.slice(0, MAX_SKIPPED_SHOWN)) {
-    core.info(`Skipped folder: ${shown(path)}: ${shown(reason)}`)
+    core.info(`Skipped folder: ${shortened(path)}: ${shortened(reason)}`)
   }
   if (folders.length > MAX_SKIPPED_SHOWN) {
     core.info(`and ${folders.length - MAX_SKIPPED_SHOWN} more skipped folders`)
@@ -213,6 +212,22 @@ function reportSkippedFolders(
     core.setFailed(`${message}. Set allowSkippedFolders to true to accept that`)
   } else {
     core.warning(message)
+  }
+}
+
+/**
+ * Writes the job summary. The log and the outputs already have the results, so
+ * a summary that cannot be written only warns.
+ *
+ * @param findings What the run found.
+ */
+async function writeSummary(findings: Findings): Promise<void> {
+  try {
+    core.summary.addRaw(summaryMarkdown(findings))
+    await core.summary.write()
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    core.warning(`Could not write the job summary: ${reason}`)
   }
 }
 
@@ -273,6 +288,14 @@ export async function run(timing?: Timing): Promise<void> {
       )
     }
 
+    const findings: Findings = {
+      projectName,
+      branch,
+      analysisId,
+      exceptionsPending: notApplied !== undefined,
+      skippedFolders
+    }
+
     // Without the workspaces nothing can be read, which must not pass.
     let workspaces: string[] | undefined
     try {
@@ -289,13 +312,17 @@ export async function run(timing?: Timing): Promise<void> {
     if (workspaces) {
       for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
         try {
-          await report(connection, projectId, analysisId, workspaces, failOn)
+          Object.assign(
+            findings,
+            await report(connection, projectId, analysisId, workspaces, failOn)
+          )
         } catch (error) {
           fail(error)
         }
       }
     }
     reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders)
+    await writeSummary(findings)
   } catch (error) {
     fail(error)
   }

@@ -10,3 +10,7 @@ export const getBooleanInput = jest.fn<typeof core.getBooleanInput>()
 export const setOutput = jest.fn<typeof core.setOutput>()
 export const setFailed = jest.fn<typeof core.setFailed>()
 export const warning = jest.fn<typeof core.warning>()
+export const summary = {
+  addRaw: jest.fn<typeof core.summary.addRaw>(),
+  write: jest.fn<typeof core.summary.write>()
+}

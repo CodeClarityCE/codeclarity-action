@@ -119,6 +119,14 @@ then only warn, and the `failOn` inputs still apply to what was found.
 Instances older than this report do not say which folders were skipped, so
 nothing changes with them.
 
+### Job summary
+
+Once the analysis has ended, the action writes a summary on the page of the
+workflow run, also when the findings fail the job: the vulnerability counts of
+each workspace, the known malicious packages and the skipped folders. Tables and
+lists stop at 50 rows. Anyone who can see the run can read it, as they can the
+log.
+
 ### Outputs
 
 | Output              | Value                                                                                                                              |

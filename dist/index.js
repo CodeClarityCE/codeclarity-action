@@ -1,8 +1,8 @@
 import * as os from 'os';
-import os__default from 'os';
+import os__default, { EOL } from 'os';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import { promises } from 'fs';
+import { promises, constants as constants$5 } from 'fs';
 import 'path';
 import http from 'http';
 import https from 'https';
@@ -28727,7 +28727,7 @@ var MediaTypes;
     });
 };
 
-(undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
+var __awaiter = (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
     return new (P || (P = Promise))(function (resolve, reject) {
         function fulfilled(value) { try { step(generator.next(value)); } catch (e) { reject(e); } }
@@ -28737,6 +28737,268 @@ var MediaTypes;
     });
 };
 const { access, appendFile, writeFile } = promises;
+const SUMMARY_ENV_VAR = 'GITHUB_STEP_SUMMARY';
+class Summary {
+    constructor() {
+        this._buffer = '';
+    }
+    /**
+     * Finds the summary file path from the environment, rejects if env var is not found or file does not exist
+     * Also checks r/w permissions.
+     *
+     * @returns step summary file path
+     */
+    filePath() {
+        return __awaiter(this, void 0, void 0, function* () {
+            if (this._filePath) {
+                return this._filePath;
+            }
+            const pathFromEnv = process.env[SUMMARY_ENV_VAR];
+            if (!pathFromEnv) {
+                throw new Error(`Unable to find environment variable for $${SUMMARY_ENV_VAR}. Check if your runtime environment supports job summaries.`);
+            }
+            try {
+                yield access(pathFromEnv, constants$5.R_OK | constants$5.W_OK);
+            }
+            catch (_a) {
+                throw new Error(`Unable to access summary file: '${pathFromEnv}'. Check if the file has correct read/write permissions.`);
+            }
+            this._filePath = pathFromEnv;
+            return this._filePath;
+        });
+    }
+    /**
+     * Wraps content in an HTML tag, adding any HTML attributes
+     *
+     * @param {string} tag HTML tag to wrap
+     * @param {string | null} content content within the tag
+     * @param {[attribute: string]: string} attrs key-value list of HTML attributes to add
+     *
+     * @returns {string} content wrapped in HTML element
+     */
+    wrap(tag, content, attrs = {}) {
+        const htmlAttrs = Object.entries(attrs)
+            .map(([key, value]) => ` ${key}="${value}"`)
+            .join('');
+        if (!content) {
+            return `<${tag}${htmlAttrs}>`;
+        }
+        return `<${tag}${htmlAttrs}>${content}</${tag}>`;
+    }
+    /**
+     * Writes text in the buffer to the summary buffer file and empties buffer. Will append by default.
+     *
+     * @param {SummaryWriteOptions} [options] (optional) options for write operation
+     *
+     * @returns {Promise<Summary>} summary instance
+     */
+    write(options) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const overwrite = !!(options === null || options === void 0 ? void 0 : options.overwrite);
+            const filePath = yield this.filePath();
+            const writeFunc = overwrite ? writeFile : appendFile;
+            yield writeFunc(filePath, this._buffer, { encoding: 'utf8' });
+            return this.emptyBuffer();
+        });
+    }
+    /**
+     * Clears the summary buffer and wipes the summary file
+     *
+     * @returns {Summary} summary instance
+     */
+    clear() {
+        return __awaiter(this, void 0, void 0, function* () {
+            return this.emptyBuffer().write({ overwrite: true });
+        });
+    }
+    /**
+     * Returns the current summary buffer as a string
+     *
+     * @returns {string} string of summary buffer
+     */
+    stringify() {
+        return this._buffer;
+    }
+    /**
+     * If the summary buffer is empty
+     *
+     * @returns {boolen} true if the buffer is empty
+     */
+    isEmptyBuffer() {
+        return this._buffer.length === 0;
+    }
+    /**
+     * Resets the summary buffer without writing to summary file
+     *
+     * @returns {Summary} summary instance
+     */
+    emptyBuffer() {
+        this._buffer = '';
+        return this;
+    }
+    /**
+     * Adds raw text to the summary buffer
+     *
+     * @param {string} text content to add
+     * @param {boolean} [addEOL=false] (optional) append an EOL to the raw text (default: false)
+     *
+     * @returns {Summary} summary instance
+     */
+    addRaw(text, addEOL = false) {
+        this._buffer += text;
+        return addEOL ? this.addEOL() : this;
+    }
+    /**
+     * Adds the operating system-specific end-of-line marker to the buffer
+     *
+     * @returns {Summary} summary instance
+     */
+    addEOL() {
+        return this.addRaw(EOL);
+    }
+    /**
+     * Adds an HTML codeblock to the summary buffer
+     *
+     * @param {string} code content to render within fenced code block
+     * @param {string} lang (optional) language to syntax highlight code
+     *
+     * @returns {Summary} summary instance
+     */
+    addCodeBlock(code, lang) {
+        const attrs = Object.assign({}, (lang && { lang }));
+        const element = this.wrap('pre', this.wrap('code', code), attrs);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML list to the summary buffer
+     *
+     * @param {string[]} items list of items to render
+     * @param {boolean} [ordered=false] (optional) if the rendered list should be ordered or not (default: false)
+     *
+     * @returns {Summary} summary instance
+     */
+    addList(items, ordered = false) {
+        const tag = ordered ? 'ol' : 'ul';
+        const listItems = items.map(item => this.wrap('li', item)).join('');
+        const element = this.wrap(tag, listItems);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML table to the summary buffer
+     *
+     * @param {SummaryTableCell[]} rows table rows
+     *
+     * @returns {Summary} summary instance
+     */
+    addTable(rows) {
+        const tableBody = rows
+            .map(row => {
+            const cells = row
+                .map(cell => {
+                if (typeof cell === 'string') {
+                    return this.wrap('td', cell);
+                }
+                const { header, data, colspan, rowspan } = cell;
+                const tag = header ? 'th' : 'td';
+                const attrs = Object.assign(Object.assign({}, (colspan && { colspan })), (rowspan && { rowspan }));
+                return this.wrap(tag, data, attrs);
+            })
+                .join('');
+            return this.wrap('tr', cells);
+        })
+            .join('');
+        const element = this.wrap('table', tableBody);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds a collapsable HTML details element to the summary buffer
+     *
+     * @param {string} label text for the closed state
+     * @param {string} content collapsable content
+     *
+     * @returns {Summary} summary instance
+     */
+    addDetails(label, content) {
+        const element = this.wrap('details', this.wrap('summary', label) + content);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML image tag to the summary buffer
+     *
+     * @param {string} src path to the image you to embed
+     * @param {string} alt text description of the image
+     * @param {SummaryImageOptions} options (optional) addition image attributes
+     *
+     * @returns {Summary} summary instance
+     */
+    addImage(src, alt, options) {
+        const { width, height } = options || {};
+        const attrs = Object.assign(Object.assign({}, (width && { width })), (height && { height }));
+        const element = this.wrap('img', null, Object.assign({ src, alt }, attrs));
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML section heading element
+     *
+     * @param {string} text heading text
+     * @param {number | string} [level=1] (optional) the heading level, default: 1
+     *
+     * @returns {Summary} summary instance
+     */
+    addHeading(text, level) {
+        const tag = `h${level}`;
+        const allowedTag = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'].includes(tag)
+            ? tag
+            : 'h1';
+        const element = this.wrap(allowedTag, text);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML thematic break (<hr>) to the summary buffer
+     *
+     * @returns {Summary} summary instance
+     */
+    addSeparator() {
+        const element = this.wrap('hr', null);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML line break (<br>) to the summary buffer
+     *
+     * @returns {Summary} summary instance
+     */
+    addBreak() {
+        const element = this.wrap('br', null);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML blockquote to the summary buffer
+     *
+     * @param {string} text quote text
+     * @param {string} cite (optional) citation url
+     *
+     * @returns {Summary} summary instance
+     */
+    addQuote(text, cite) {
+        const attrs = Object.assign({}, (cite && { cite }));
+        const element = this.wrap('blockquote', text, attrs);
+        return this.addRaw(element).addEOL();
+    }
+    /**
+     * Adds an HTML anchor tag to the summary buffer
+     *
+     * @param {string} text link text/content
+     * @param {string} href hyperlink
+     *
+     * @returns {Summary} summary instance
+     */
+    addLink(text, href) {
+        const element = this.wrap('a', text, { href });
+        return this.addRaw(element).addEOL();
+    }
+}
+const _summary = new Summary();
+const summary = _summary;
 
 (undefined && undefined.__awaiter) || function (thisArg, _arguments, P, generator) {
     function adopt(value) { return value instanceof P ? value : new P(function (resolve) { resolve(value); }); }
@@ -28967,6 +29229,19 @@ const ENDED_BADLY = ['failed', 'failure', 'cancelled'];
  */
 function printable(text) {
     return String(text).replace(/[^\w.,@/~+:!*'() -]/g, '?');
+}
+/** How many characters of a folder's name or reason are shown. */
+const MAX_SHOWN_LENGTH = 200;
+/**
+ * Makes a skipped folder's name or reason safe to log, and cuts a long one.
+ *
+ * @param text The name or the reason.
+ * @returns The printable text.
+ */
+function shortened(text) {
+    return text.length > MAX_SHOWN_LENGTH
+        ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
+        : printable(text);
 }
 /**
  * Calls a route of the organization and returns its JSON answer.
@@ -29443,6 +29718,140 @@ async function getMaliciousPackages(connection, projectId, analysisId, workspace
     return { advisories: [...found.values()], errors };
 }
 
+/** How many rows a table or a list of the summary shows. */
+const MAX_ROWS = 50;
+/** The columns of the vulnerability table, with the count each one shows. */
+const COLUMNS = [
+    ['Critical', 'number_of_critical'],
+    ['High', 'number_of_high'],
+    ['Medium', 'number_of_medium'],
+    ['Low', 'number_of_low'],
+    ['Info', 'number_of_none']
+];
+/**
+ * Shows outside text as Markdown code. printable leaves no backtick, pipe or
+ * line break in it, so it cannot end the code or the table cell.
+ *
+ * @param text The text, such as a workspace's name.
+ * @returns The Markdown.
+ */
+const code = (text) => `\`${printable(text)}\``;
+/**
+ * Cuts rows to the ones the summary shows.
+ *
+ * @param rows Every row.
+ * @param noun What the rows are, for the line that counts the others.
+ * @returns The rows shown, and that line if some are left out.
+ */
+function firstRows(rows, noun) {
+    if (rows.length <= MAX_ROWS)
+        return rows;
+    const more = `And ${rows.length - MAX_ROWS} more ${noun}.`;
+    return [...rows.slice(0, MAX_ROWS), '', more];
+}
+/**
+ * Says that a part of the summary misses some workspaces.
+ *
+ * @param unread How many workspaces could not be read.
+ * @returns The lines, none when every workspace was read.
+ */
+function incomplete(unread) {
+    if (unread === 0)
+        return [];
+    const noun = unread === 1 ? 'workspace' : 'workspaces';
+    return ['', `**Incomplete:** ${unread} ${noun} could not be read.`];
+}
+/**
+ * Writes the vulnerability counts of each workspace as a table.
+ *
+ * @param vulnerabilities The counts, if they were read.
+ * @returns The Markdown lines.
+ */
+function vulnerabilityLines(vulnerabilities) {
+    const workspaces = Object.entries(vulnerabilities?.result.workspaces ?? {});
+    if (!vulnerabilities || workspaces.length === 0) {
+        return ['', 'They could not be read.'];
+    }
+    const row = (name, stats) => `| ${[name, ...COLUMNS.map(([, count]) => stats[count])].join(' | ')} |`;
+    return [
+        '',
+        `| Workspace | ${COLUMNS.map(([title]) => title).join(' | ')} |`,
+        `| --- |${' ---: |'.repeat(COLUMNS.length)}`,
+        ...(workspaces.length > 1
+            ? [row('**Total**', vulnerabilities.result.data)]
+            : []),
+        ...firstRows(workspaces.map(([name, stats]) => row(code(name), stats)), 'workspaces'),
+        ...incomplete(vulnerabilities.unread)
+    ];
+}
+/**
+ * Lists the known malicious packages, each package version once.
+ *
+ * @param malicious The advisories, if they were read.
+ * @returns The Markdown lines.
+ */
+function maliciousLines(malicious) {
+    if (!malicious)
+        return ['', 'They could not be read.'];
+    const { advisories, unread } = malicious;
+    const ids = new Map();
+    for (const advisory of advisories) {
+        const name = `${advisory.AffectedDependency}@${advisory.AffectedVersion}`;
+        ids.set(name, [...(ids.get(name) ?? []), code(advisory.AdvisoryId)]);
+    }
+    const packages = [...ids].map(([name, found]) => `- ${code(name)}: ${found.join(', ')}`);
+    const none = unread === 0 ? ['None.'] : ['None in the workspaces read.'];
+    return [
+        '',
+        ...(packages.length > 0 ? firstRows(packages, 'packages') : none),
+        ...incomplete(unread)
+    ];
+}
+/**
+ * Lists the folders the analysis skipped.
+ *
+ * @param folders The folders.
+ * @returns The Markdown lines, none without a skipped folder.
+ */
+function skippedLines(folders) {
+    if (folders.length === 0)
+        return [];
+    const rows = folders.map(({ path, reason }) => `- \`${shortened(path)}\`: \`${shortened(reason)}\``);
+    return [
+        '',
+        '### Skipped folders',
+        '',
+        'The analysis is incomplete: these folders were not analyzed.',
+        '',
+        ...firstRows(rows, 'folders')
+    ];
+}
+/**
+ * Writes what a run found as Markdown.
+ *
+ * @param findings What the run found.
+ * @returns The Markdown.
+ */
+function summaryMarkdown(findings) {
+    const { projectName, branch, analysisId } = findings;
+    const lines = [
+        '## CodeClarity',
+        '',
+        `Analysis ${code(analysisId)} of ${code(projectName)}, branch ${code(branch)}.`,
+        ...(findings.exceptionsPending
+            ? ['', 'Excepted vulnerabilities may still be counted.']
+            : []),
+        '',
+        '### Vulnerabilities',
+        ...vulnerabilityLines(findings.vulnerabilities),
+        '',
+        '### Known malicious packages',
+        ...maliciousLines(findings.malicious),
+        ...skippedLines(findings.skippedFolders)
+    ];
+    return `${lines.join('\n')}\n`;
+}
+
 /**
  * Reads the instance, organization and token from the environment, under the
  * names the codeclarity CLI uses.
@@ -29466,8 +29875,6 @@ function readConnection() {
 }
 /** How many skipped folders the log lists. */
 const MAX_SKIPPED_SHOWN = 20;
-/** How many characters of a folder's name or reason the log shows. */
-const MAX_SHOWN_LENGTH = 200;
 /**
  * Fails the run with an error's message.
  *
@@ -29484,6 +29891,7 @@ function fail(error) {
  * @param analysisId The analysis's id.
  * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
+ * @returns What it read, for the job summary.
  */
 async function reportVulnerabilities(connection, projectId, analysisId, workspaces, failOn) {
     const { result, errors } = await getResult(connection, projectId, analysisId, workspaces);
@@ -29529,6 +29937,7 @@ async function reportVulnerabilities(connection, projectId, analysisId, workspac
         warning(`The vulnerability counts are incomplete: ${errors.length} ${noun} could not be read`);
     }
     errors.forEach(fail);
+    return { vulnerabilities: { result, unread: errors.length } };
 }
 /**
  * Names the known malicious packages of an ended analysis and sets their output.
@@ -29538,6 +29947,7 @@ async function reportVulnerabilities(connection, projectId, analysisId, workspac
  * @param analysisId The analysis's id.
  * @param workspaces The analysis's workspaces.
  * @param failOn Which findings fail the run; the others only warn.
+ * @returns What it read, for the job summary.
  */
 async function reportMaliciousPackages(connection, projectId, analysisId, workspaces, failOn) {
     const { advisories, errors } = await getMaliciousPackages(connection, projectId, analysisId, workspaces);
@@ -29567,6 +29977,7 @@ async function reportMaliciousPackages(connection, projectId, analysisId, worksp
         warning(`The list of malicious packages is incomplete: ${errors.length} ${noun} could not be read`);
         errors.forEach(fail);
     }
+    return { malicious: { advisories, unread: errors.length } };
 }
 /**
  * Lists the folders an analysis skipped, so its results are not taken as complete.
@@ -29578,11 +29989,8 @@ async function reportMaliciousPackages(connection, projectId, analysisId, worksp
 function reportSkippedFolders(folders, failOn, allowed) {
     if (folders.length === 0)
         return;
-    const shown = (text) => text.length > MAX_SHOWN_LENGTH
-        ? `${printable(text.slice(0, MAX_SHOWN_LENGTH))}...`
-        : printable(text);
     for (const { path, reason } of folders.slice(0, MAX_SKIPPED_SHOWN)) {
-        info(`Skipped folder: ${shown(path)}: ${shown(reason)}`);
+        info(`Skipped folder: ${shortened(path)}: ${shortened(reason)}`);
     }
     if (folders.length > MAX_SKIPPED_SHOWN) {
         info(`and ${folders.length - MAX_SKIPPED_SHOWN} more skipped folders`);
@@ -29594,6 +30002,22 @@ function reportSkippedFolders(folders, failOn, allowed) {
     }
     else {
         warning(message);
+    }
+}
+/**
+ * Writes the job summary. The log and the outputs already have the results, so
+ * a summary that cannot be written only warns.
+ *
+ * @param findings What the run found.
+ */
+async function writeSummary(findings) {
+    try {
+        summary.addRaw(summaryMarkdown(findings));
+        await summary.write();
+    }
+    catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        warning(`Could not write the job summary: ${reason}`);
     }
 }
 /**
@@ -29629,6 +30053,13 @@ async function run(timing) {
         if (notApplied) {
             warning(`${notApplied}. Excepted vulnerabilities may still be counted`);
         }
+        const findings = {
+            projectName,
+            branch,
+            analysisId,
+            exceptionsPending: notApplied !== undefined,
+            skippedFolders
+        };
         // Without the workspaces nothing can be read, which must not pass.
         let workspaces;
         try {
@@ -29641,7 +30072,7 @@ async function run(timing) {
         if (workspaces) {
             for (const report of [reportVulnerabilities, reportMaliciousPackages]) {
                 try {
-                    await report(connection, projectId, analysisId, workspaces, failOn);
+                    Object.assign(findings, await report(connection, projectId, analysisId, workspaces, failOn));
                 }
                 catch (error) {
                     fail(error);
@@ -29649,6 +30080,7 @@ async function run(timing) {
             }
         }
         reportSkippedFolders(skippedFolders, failOn, allowSkippedFolders);
+        await writeSummary(findings);
     }
     catch (error) {
         fail(error);

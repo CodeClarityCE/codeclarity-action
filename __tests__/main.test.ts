@@ -956,4 +956,151 @@ describe('main.ts', () => {
       'Missing environment variables: CODECLARITY_ORG, CODECLARITY_TOKEN. EMAIL, PASSWORD and DOMAIN are no longer used: sign in with an Organization token'
     )
   })
+
+  /** The Markdown of the job summary, which a run writes once. */
+  const writtenSummary = () => {
+    expect(core.summary.write).toHaveBeenCalledTimes(1)
+    return core.summary.addRaw.mock.calls.map(([text]) => text).join('')
+  }
+
+  it('writes the counts to the job summary, also when they fail the job', async () => {
+    stubRun({ ...none, critical: 2, none: 1 })
+    inputs.failOnCritical = 'true'
+
+    await run(timing)
+
+    expect(core.setFailed).toHaveBeenCalledTimes(1)
+    expect(writtenSummary()).toContain(`## CodeClarity
+
+Analysis \`an\` of \`acme/api\`, branch \`main\`.
+
+### Vulnerabilities
+
+| Workspace | Critical | High | Medium | Low | Info |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| \`.\` | 2 | 0 | 0 | 0 | 1 |
+`)
+  })
+
+  it('totals the workspaces in the job summary and says that some are missing', async () => {
+    const answer = { body: { data: [] } }
+    const strange = 'a|b`<c>'
+    const statsRoute = (workspace: string) =>
+      `${results}/vulnerabilities/stats?${new URLSearchParams({ workspace })}`
+    stubWorkspaces(
+      { '.': answer, [strange]: answer, unread: answer },
+      {
+        [statsRoute('.')]: { body: { data: counts({ ...none, high: 3 }) } },
+        [statsRoute(strange)]: { body: { data: counts({ ...none, high: 1 }) } },
+        [statsRoute('unread')]: { status: 500, body: {} }
+      }
+    )
+
+    await run(timing)
+
+    const summary = writtenSummary()
+    expect(summary).toContain('| **Total** | 0 | 4 | 0 | 0 | 0 |')
+    expect(summary).toContain('| `a?b??c?` | 0 | 1 | 0 | 0 | 0 |')
+    expect(summary).toContain('**Incomplete:** 1 workspace could not be read.')
+  })
+
+  it('says in the job summary that the results could not be read', async () => {
+    stubRun(none, ['completed'], undefined, {
+      [`${results}/sbom/workspaces`]: { status: 403, body: {} }
+    })
+
+    await run(timing)
+
+    expect(writtenSummary()).toContain('They could not be read.')
+  })
+
+  it('writes no job summary when the analysis fails', async () => {
+    stubRun(none, ['failed'])
+
+    await run(timing)
+
+    expect(core.summary.write).not.toHaveBeenCalled()
+  })
+
+  it('only warns when the job summary cannot be written', async () => {
+    stubRun()
+    core.summary.write.mockRejectedValueOnce(new Error('no summary file'))
+
+    await run(timing)
+
+    expect(core.setFailed).not.toHaveBeenCalled()
+    expect(core.warning.mock.calls).toEqual([
+      ['Could not write the job summary: no summary file']
+    ])
+  })
+
+  it('names malicious packages and skipped folders in the job summary', async () => {
+    stubRun(
+      none,
+      [],
+      {
+        body: {
+          data: [
+            advisory('evil'),
+            advisory('evil', '1.2.3', 'MAL-2026-2'),
+            advisory('w`o\nrse')
+          ]
+        }
+      },
+      {
+        [`GET ${org}/projects/p/analyses/an`]: {
+          body: {
+            data: {
+              status: 'completed',
+              steps: [
+                [
+                  {
+                    Result: {
+                      skipped_folders: [{ path: 'web', reason: noLockfile }]
+                    }
+                  }
+                ]
+              ]
+            }
+          }
+        }
+      }
+    )
+
+    await run(timing)
+
+    expect(writtenSummary()).toContain(`### Known malicious packages
+
+- \`evil@1.2.3\`: \`MAL-2026-1\`, \`MAL-2026-2\`
+- \`w?o?rse@1.2.3\`: \`MAL-2026-1\`
+
+### Skipped folders
+
+The analysis is incomplete: these folders were not analyzed.
+
+- \`web\`: \`${noLockfile}\`
+`)
+  })
+
+  it('leaves skipped folders out of the job summary when there are none', async () => {
+    stubRun()
+
+    await run(timing)
+
+    const summary = writtenSummary()
+    expect(summary).toContain('### Known malicious packages\n\nNone.\n')
+    expect(summary).not.toContain('Skipped folders')
+  })
+
+  it('cuts a long list in the job summary', async () => {
+    stubMalicious(
+      ...Array.from({ length: 53 }, (_, index) => advisory(`evil-${index}`))
+    )
+
+    await run(timing)
+
+    const summary = writtenSummary()
+    expect(summary.match(/^- /gm)).toHaveLength(50)
+    expect(summary).toContain('\n\nAnd 3 more packages.\n')
+  })
 })
